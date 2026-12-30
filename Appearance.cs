@@ -13,7 +13,11 @@ internal static class DeskPalette
     {
         if (!Brushes.TryGetValue(hex, out var brush))
         {
-            brush = new SolidColorBrush(Adapt(Color.Parse(hex)));
+            var mapped=hex.ToUpperInvariant() switch {
+                "#181F27"=>"#1b1b2a","#181E27"=>"#14141f","#222B34"=>"#202032",
+                "#384553"=>"#36364d","#284345"=>"#373054","#A2AAA7"=>"#b7b4cd",
+                "#B6E0D6"=>"#cbbdff",_=>hex};
+            brush = new SolidColorBrush(Adapt(Color.Parse(mapped)));
             Brushes.Add(hex, brush);
         }
         return brush;

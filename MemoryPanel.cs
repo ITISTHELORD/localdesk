@@ -9,7 +9,7 @@ using Avalonia.Threading;
 
 namespace LocalDesk;
 
-internal sealed record GpuMemory(string Name, long UsedMiB, long TotalMiB);
+internal sealed record GpuMemory(string Name, long UsedMiB, long TotalMiB){internal int? Load{get;init;}}
 internal sealed record ResidentMemory(string Name, long Bytes, long? VramBytes, int? Context);
 
 internal static class ResourceReader
@@ -38,9 +38,9 @@ internal static class ResourceReader
         foreach(var line in text.Split('\n',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries))
         {
             var columns=line.Split(',',StringSplitOptions.TrimEntries);
-            if(columns.Length==3 && long.TryParse(columns[1],NumberStyles.None,CultureInfo.InvariantCulture,out var used) &&
+            if(columns.Length is 3 or 4 && long.TryParse(columns[1],NumberStyles.None,CultureInfo.InvariantCulture,out var used) &&
                 long.TryParse(columns[2],NumberStyles.None,CultureInfo.InvariantCulture,out var total) && total>0)
-                gpus.Add(new(columns[0],used,total));
+                gpus.Add(new(columns[0],used,total){Load=columns.Length==4&&int.TryParse(columns[3],out int gpu)&&gpu>=0&&gpu<=100?gpu:null});
         }
         return gpus;
     }
@@ -53,7 +53,7 @@ internal static class ResourceReader
         try
         {
             var start = new ProcessStartInfo(exe) { UseShellExecute=false, CreateNoWindow=true, RedirectStandardOutput=true, RedirectStandardError=true };
-            start.ArgumentList.Add("--query-gpu=name,memory.used,memory.total");
+            start.ArgumentList.Add("--query-gpu=name,memory.used,memory.total,utilization.gpu");
             start.ArgumentList.Add("--format=csv,noheader,nounits");
             using var process=Process.Start(start);
             if(process==null)return [];

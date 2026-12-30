@@ -145,6 +145,7 @@ public sealed partial class MainWindow
 
     void NotifyRun(Conversation chat, ChatMessage? reply, string title, string detail)
     {
+        if(mobile!=null&&!closingWorkspace&&PhoneCanSee(chat))_ = mobile.Push(title);
         if (!preferences.RunNotifications || closingWorkspace || (IsActive && WindowState != WindowState.Minimized)) return;
         notifications?.Show(title, detail, () => FocusRun(chat, reply));
     }
@@ -155,7 +156,7 @@ public sealed partial class MainWindow
         if(WindowState==WindowState.Minimized)WindowState=WindowState.Normal;
         Activate();
         if(approvalWindow!=null&&current==chat&&activeMessage==reply)
-        {approvalWindow.Activate();return;}
+        {if(pendingToolReview!=null)pendingToolReview.TrySetResult(true);else approvalWindow.Activate();return;}
         notificationDestination=(chat,reply);
         OpenNotificationDestination();
     }

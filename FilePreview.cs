@@ -78,6 +78,11 @@ public sealed partial class MainWindow
                     if (ct.IsCancellationRequested) { bitmap.Dispose(); bitmap = null; return; }
                     view.Content = new Image { Source = bitmap, Stretch = Stretch.Uniform, MaxHeight = 580, Margin = new Thickness(16) };
                 }
+                else if(LargeArchives.IsZip(path))
+                {
+                    var archive=await Task.Run(()=>LargeArchives.Inspect(path,"",18000,ct),ct);
+                    if(!ct.IsCancellationRequested)view.Content=new SelectableTextBlock{Text=archive,Margin=new Thickness(16),TextWrapping=TextWrapping.Wrap,FontSize=13};
+                }
                 else if (AttachedFiles.HasTextExtension(path))
                 {
                     var result = firstLine is { } line?(Text:await PreviewFiles.ReadAround(path,line,ct),Truncated:false):
@@ -116,8 +121,14 @@ public sealed partial class MainWindow
 
     Button AttachmentLink(FileAttachment file)
     {
+        if(file.IsFolder){
+            var folder=Button("Folder: "+file.Name,(_,_)=>{
+                status.Text=Directory.Exists(file.SourcePath)?"Read-only folder reference: "+file.SourcePath:"Folder no longer exists; reattach it.";
+            });
+            ToolTip.SetTip(folder,file.SourcePath);return folder;
+        }
         var saved = File.Exists(file.StoredPath);
-        return PreviewLink(file.Name, saved ? file.StoredPath : file.SourcePath,
+        return PreviewLink(file.Name+(LargeArchives.IsZip(file.SourcePath)?" · "+LargeArchives.Size(LargeArchives.SizeOf(file.SourcePath)):""), saved ? file.StoredPath : file.SourcePath,
             original: saved ? file.SourcePath : null, name: file.Name);
     }
 

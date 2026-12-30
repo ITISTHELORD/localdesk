@@ -12,13 +12,15 @@ public sealed record FocusedResult(bool Passed, string Summary, string? LogPath 
 internal static class Verification
 {
     public const int MaxRepairs = 2;
+    internal static bool IsNodeCheck(string kind) => kind is "JavaScript syntax" or "Node.js behavior test";
+    internal static bool RunsCommand(string kind) => kind == ".NET test filter" || IsNodeCheck(kind);
 
     public static string? Target(string root, FocusedCheck check,bool allowMissingText=false)
     {
-        if(check.Kind is not ("Text present" or "Text absent" or ".NET test filter") ||
-            string.IsNullOrWhiteSpace(check.Expected)||check.Expected.Length>2000)return null;
+        if(check.Kind is not ("Text present" or "Text absent" or ".NET test filter") && !IsNodeCheck(check.Kind)) return null;
+        if(!IsNodeCheck(check.Kind) && (string.IsNullOrWhiteSpace(check.Expected)||check.Expected.Length>2000))return null;
         var path=ProjectBrief.Resolve(root,check.RelativePath);
-        if(path==null && allowMissingText && check.Kind!=".NET test filter")
+        if(path==null && allowMissingText && !RunsCommand(check.Kind))
         {
             try
             {
@@ -34,6 +36,8 @@ internal static class Verification
         if(path==null)return null;
         if(check.Kind==".NET test filter")
             return Path.GetExtension(path).Equals(".csproj",StringComparison.OrdinalIgnoreCase)?path:null;
+        if(IsNodeCheck(check.Kind))
+            return Path.GetExtension(path).ToLowerInvariant() is ".js" or ".mjs" or ".cjs" ? path : null;
         return AttachedFiles.HasTextExtension(path)?path:null;
     }
 
@@ -52,7 +56,7 @@ internal static class Verification
             (check.Kind=="Text present"?" should contain ":" should omit ")+check.Expected);
     }
 
-    static readonly Regex ErrorLine=new(@"\berror\s+[A-Z]+\d+\s*:|\berror\s*:|\bFailed\s+[^\s]",RegexOptions.IgnoreCase|RegexOptions.Compiled);
+    static readonly Regex ErrorLine=new(@"\berror\[[A-Z]\d+\]|\berror\s+[A-Z]+\d+\s*:|\berror\s*:|\bFailed\s+[^\s]",RegexOptions.IgnoreCase|RegexOptions.Compiled);
     public static async Task<string> Errors(string path,CancellationToken ct)
     {
         if(!File.Exists(path))return "The check failed without a readable log.";
@@ -63,7 +67,7 @@ internal static class Verification
         using var stream=File.OpenRead(path);
         if(stream.Length>4*1024*1024)return "Check log is too large to summarize. Inspect specific errors from the log.";
         using var reader=new StreamReader(stream);
-        int scanned=0;
+        int scanned=0, rustLines=0;
         while(scanned++<15000 && await reader.ReadLineAsync(ct) is { } line)
         {
             line=line.Trim();
@@ -71,7 +75,15 @@ internal static class Verification
             if(line.Length>chars)line=line[..chars]+"…";
             tail.Enqueue(line);
             if(tail.Count>6)tail.Dequeue();
-            if(ErrorLine.IsMatch(line)&&unique.Add(line))errors.Add(line);
+            if(ErrorLine.IsMatch(line)){
+                if(unique.Add(line))errors.Add(line);
+                rustLines=line.StartsWith("error[",StringComparison.Ordinal)||line.StartsWith("error:",StringComparison.Ordinal)?7:0;
+            }else if(rustLines>0){
+                rustLines--;
+                if(line.StartsWith("-->")||line.StartsWith("help:")||line.StartsWith("= note:")||
+                    (line.Contains('|')&&line!="|"&&(char.IsDigit(line[0])||line.Contains("expected"))))
+                    if(unique.Add(line))errors.Add(line);
+            }
             if(errors.Count==cap)break;
         }
         return string.Join("\n", errors.Count>0?errors:tail.ToList());
@@ -110,9 +122,9 @@ public sealed partial class MainWindow
         var panel=new StackPanel { Margin=new Thickness(22),Spacing=12 };
         panel.Children.Add(new TextBlock { Text="Focused verification",FontSize=24,FontWeight=FontWeight.SemiBold });
         panel.Children.Add(EvidenceText(entry.Folder));
-        var kinds=new[]{"Text present","Text absent",".NET test filter"};
+        var kinds=new[]{"Text present","Text absent",".NET test filter","JavaScript syntax","Node.js behavior test"};
         var kind=new ComboBox { ItemsSource=kinds,SelectedItem=entry.Verification?.Kind??kinds[0] };
-        var file=new TextBox { Text=entry.Verification?.RelativePath,PlaceholderText="Project-relative file or test .csproj path" };
+        var file=new TextBox { Text=entry.Verification?.RelativePath,PlaceholderText="Project-relative file path" };
         var expected=new TextBox { Text=entry.Verification?.Expected,PlaceholderText="Exact text or test filter",MaxLength=2000,
             AcceptsReturn=true, Height=105,TextWrapping=TextWrapping.Wrap };
         panel.Children.Add(kind);
@@ -120,7 +132,7 @@ public sealed partial class MainWindow
         panel.Children.Add(expected);
         var repair=new CheckBox { Content="Offer up to two repair attempts when a build or focused check fails",IsChecked=entry.RepairChecks };
         panel.Children.Add(repair);
-        var note=EvidenceText("A text check verifies exact content. A .NET test filter must match at least one passing test.");
+        var note=EvidenceText("JavaScript syntax checks parse one file. Node.js behavior tests run an existing test file with your approval. Firefox interactions still need a browser check unless your test exercises them.");
         panel.Children.Add(note);
         var actions=new WrapPanel { Orientation=Orientation.Horizontal };
         void Save(FocusedCheck? check)
@@ -137,7 +149,7 @@ public sealed partial class MainWindow
             var check=new FocusedCheck(kind.SelectedItem?.ToString()??"", file.Text?.Trim()??"", expected.Text??"");
             if(Verification.Target(entry.Folder,check,allowMissingText:true)==null)
             {
-                note.Text="Enter a project-relative text file or existing test .csproj, and a nonempty expected value.";
+                note.Text="Enter a valid project-relative file and any expected text or test filter required by the selected check.";
                 return;
             }
             Save(check);
@@ -151,11 +163,25 @@ public sealed partial class MainWindow
 
     async Task<FocusedResult> RunFocusedCheck(ChatMessage reply,FocusedCheck check,int attempt,CancellationToken ct)
     {
-        if(check.Kind!=".NET test filter")
+        if(!Verification.RunsCommand(check.Kind))
             return await Verification.CheckText(current.Project,check,ct);
         var path=Verification.Target(current.Project,check);
         if(path==null)return new(false,"The selected test project is unavailable.");
         var log=Path.Combine(store.Root,"build-checks",current.Id,reply.Marker+$"-test-{attempt}.log");
+        if (Verification.IsNodeCheck(check.Kind))
+        {
+            bool syntax = check.Kind == "JavaScript syntax";
+            string[] nodeArgs = [syntax ? "--check" : "--test", path];
+            var nodeProposal = new ToolProposal(check.Kind, System.Text.Json.JsonSerializer.Serialize(new
+                { working_folder = current.Project, executable = "node", arguments = nodeArgs }));
+            if (!await TimedReview(nodeProposal, ct)) throw new AgentClient.LoopException("JavaScript check declined.");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromMinutes(2));
+            var run = await ProjectEvidence.RunCheckProcess("node", current.Project, nodeArgs, log, timeout.Token);
+            return new(run.ExitCode == 0, run.ExitCode == 0
+                ? syntax ? "JavaScript syntax passed. Browser behavior still needs verification." : "The configured Node.js behavior test passed."
+                : $"JavaScript check failed (exit {run.ExitCode}).", log);
+        }
         var results=Path.Combine(Path.GetDirectoryName(log)!,reply.Marker+"-results-"+Guid.NewGuid().ToString("N"));
         var args=new[]{"test",path,"-c","Release","--nologo","--filter",check.Expected,"--results-directory",results,"--logger","trx;LogFilePrefix=focused"};
         var proposal=new ToolProposal("focused .NET test",System.Text.Json.JsonSerializer.Serialize(new {
@@ -179,7 +205,7 @@ public sealed partial class MainWindow
             RunJournal.Save(store.Root,current.Id,state);
             Save();
         }
-        if(state.FocusedCheck!=null && state.Focused==null && (current.BranchFolder==null || state.FocusedCheck.Kind!=".NET test filter") && (state.Build?.ExitCode is null or 0 ||
+        if(state.FocusedCheck!=null && state.Focused==null && (current.BranchFolder==null || !Verification.RunsCommand(state.FocusedCheck.Kind)) && (state.Build?.ExitCode is null or 0 ||
             state.FocusedCheck.Kind!=".NET test filter"))
         {
             state.Focused=reply.Focused=await RunFocusedCheck(reply,state.FocusedCheck,state.RepairAttempts,ct);

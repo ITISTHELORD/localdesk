@@ -27,6 +27,31 @@ internal static class BranchApply
     public static BranchOrigin ReadOrigin(string copy) =>
         JsonSerializer.Deserialize<BranchOrigin>(File.ReadAllText(BaselinePath(copy))) ?? throw new IOException("The branch origin is unavailable.");
 
+    // Advance only approved files to the exact hashes written, never to the current
+    // contents of the original project. This preserves unseen, unrelated changes.
+    internal static BranchOrigin Advance(string copy,BranchOrigin expected,IReadOnlyList<ReviewedEdit> applied){
+        var path=BaselinePath(copy);
+        if(WorkspaceScope.HasReparsePoint(path))throw new IOException("The change record is linked.");
+        var disk=ReadOrigin(copy);
+        if(!string.Equals(disk.Source,expected.Source,StringComparison.OrdinalIgnoreCase)||
+           disk.Baseline.Count!=expected.Baseline.Count||expected.Baseline.Any(kv=>disk.Baseline.GetValueOrDefault(kv.Key)!=kv.Value))
+            throw new IOException("Comparison changed. Reopen review.");
+        var next=new Dictionary<string,string>(disk.Baseline,StringComparer.OrdinalIgnoreCase);
+        foreach(var f in applied){
+            if(f.Undone||next.GetValueOrDefault(f.Relative)!=f.BeforeHash)throw new IOException("Review is out of date.");
+            if(f.AfterHash==null)next.Remove(f.Relative);else next[f.Relative]=f.AfterHash;
+        }
+        var result=new BranchOrigin(expected.Source,next);
+        string temporary=path+"."+Guid.NewGuid().ToString("N");
+        try{
+            using(var h=new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                JsonSerializer.Serialize(h,result);h.Flush(true);
+            }
+            File.Replace(temporary,path,null);
+        }finally{if(File.Exists(temporary))File.Delete(temporary);}
+        return result;
+    }
+
     private static Dictionary<string,string> Inventory(string folder, CancellationToken ct)
     {
         if (!Directory.Exists(folder) || WorkspaceScope.HasReparsePoint(folder)) throw new IOException("The branch folder is missing or linked.");
@@ -105,7 +130,7 @@ internal static class BranchApply
         return changes;
     }
 
-    public static void Apply(string branch, BranchOrigin origin, MergeFile file, string backup)
+    public static string? Apply(string branch, BranchOrigin origin, MergeFile file, string backup,BranchEditSelection? selection=null)
     {
         if (file.Conflict != null) throw new IOException(file.Conflict);
         var from = SafePath(branch, file.Relative);
@@ -116,6 +141,13 @@ internal static class BranchApply
         byte[]? content = file.After == null ? null : File.ReadAllBytes(from);
         if (content != null && Convert.ToHexString(SHA256.HashData(content)) != file.After)
             throw new IOException("The branch changed after review.");
+        if(selection!=null)
+        {
+            if(file.Before==null||file.After==null||selection.BeforeHash!=file.Before||selection.BranchHash!=file.After)
+                throw new IOException("The selected edit does not match the reviewed files.");
+            content=selection.Content;
+        }
+        var actualAfter=content==null?null:TextEditPreview.Hash(content);
         var originalParent = Path.GetDirectoryName(to)!;
         if (content != null) Directory.CreateDirectory(originalParent);
         string? temp = null;
@@ -130,7 +162,7 @@ internal static class BranchApply
             if (file.Before == null)
             {
                 File.Move(temp!, to, overwrite: false);
-                return;
+                return actualAfter;
             }
             var saved = SafePath(backup, file.Relative);
             Directory.CreateDirectory(Path.GetDirectoryName(saved)!);
@@ -154,12 +186,12 @@ internal static class BranchApply
             if (matches)
             {
                 File.Delete(displaced);
-                return;
+                return actualAfter;
             }
             try
             {
                 if(temp==null)File.Move(displaced,to,overwrite:false);
-                else if(HashFile(to)==file.After)File.Replace(displaced,to,null);
+                else if(HashFile(to)==actualAfter)File.Replace(displaced,to,null);
             }
             catch(Exception error) when(error is IOException or UnauthorizedAccessException)
             { throw new IOException("The original changed during apply. Its displaced copy is at "+displaced,error); }
@@ -168,6 +200,18 @@ internal static class BranchApply
             throw new IOException("The original changed during apply and was restored.");
         }
         finally { if (temp != null && File.Exists(temp)) File.Delete(temp); }
+    }
+
+    internal static TextEditPreview PlanPartial(string branch,BranchOrigin origin,MergeFile file)
+    {
+        if(file.Conflict!=null||file.Before==null||file.After==null)throw new IOException("Only modified conflict-free files can be reviewed in parts.");
+        var from=SafePath(branch,file.Relative);var to=SafePath(origin.Source,file.Relative);
+        if(new FileInfo(from).Length>TextEditPreview.LimitBytes||new FileInfo(to).Length>TextEditPreview.LimitBytes)
+            throw new IOException("File exceeds the partial review limit.");
+        var left=File.ReadAllBytes(to);var right=File.ReadAllBytes(from);
+        if(TextEditPreview.Hash(left)!=file.Before||TextEditPreview.Hash(right)!=file.After)
+            throw new IOException("The file changed after it was listed. Reopen review.");
+        return TextEditPreview.Create(left,right);
     }
 
     public static (string Original,string Branch) Preview(string branch, BranchOrigin origin, MergeFile file)
@@ -232,6 +276,7 @@ public sealed partial class MainWindow
         dialog.Closing += (_,e)=>{if(writing)e.Cancel=true;};
         BranchOrigin? origin = null;
         var rows = new List<(MergeFile File,CheckBox Check)>();
+        var partials = new Dictionary<string,BranchEditSelection>(StringComparer.OrdinalIgnoreCase);
         dialog.Opened += async (_,_) =>
         {
             try
@@ -243,7 +288,7 @@ public sealed partial class MainWindow
                 if(changes.Count==0)note.Text="There are no eligible changes to apply.";
                 foreach(var change in changes)
                 {
-                    var row = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), Margin = new Thickness(0,0,10,0) };
+                    var row = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto"), Margin = new Thickness(0,0,10,0) };
                     var check = new CheckBox { IsEnabled = change.Conflict==null, Margin = new Thickness(0,0,6,0) };
                     check.IsCheckedChanged += (_,_)=>apply.IsEnabled=rows.Any(r=>r.Check.IsChecked==true);
                     row.Children.Add(check);
@@ -261,6 +306,26 @@ public sealed partial class MainWindow
                     });
                     Grid.SetColumn(preview,2);
                     row.Children.Add(preview);
+                    if(change.Conflict==null&&change.Before!=null&&change.After!=null)
+                    {
+                        bool prose=Path.GetExtension(change.Relative).ToLowerInvariant() is ".txt" or ".md" or ".rst";
+                        var pick=Button("Pick changes...",async(_,_)=>{
+                            try
+                            {
+                                var planned=await Task.Run(()=>BranchApply.PlanPartial(branch,origin,change));
+                                if(lifetime.IsCancellationRequested)return;
+                                var chosen=await PickEditHunks(dialog,planned,prose);
+                                if(chosen==null)return;
+                                partials[change.Relative]=chosen;
+                                check.IsChecked=true;
+                                desc.Text=change.Kind+" / selected changes only / "+change.Relative;
+                                note.Text="Review saved. Apply selected files to write the chosen parts.";
+                            }
+                            catch(Exception error)when(error is IOException or UnauthorizedAccessException or ArgumentException)
+                            {if(!lifetime.IsCancellationRequested)note.Text=error.Message;}
+                        });
+                        Grid.SetColumn(pick,3);row.Children.Add(pick);
+                    }
                     rows.Add((change,check));
                     files.Children.Add(row);
                 }
@@ -276,13 +341,28 @@ public sealed partial class MainWindow
             writing=true;
             apply.IsEnabled=false;
             files.IsEnabled=false;
-            var backup=Path.Combine(store.Root,"branch-backups",current.Id,Guid.NewGuid().ToString("N"));
+            var runId=Guid.NewGuid().ToString("N");
+            var backup=Path.Combine(store.Root,"branch-backups",current.Id,runId);
+            var reviewed=new ReviewedEditRun(runId,origin.Source,backup,DateTimeOffset.UtcNow,[]);
             var errors=new List<string>();
             int done=0;
             foreach(var row in selection)
             {
-                try{await Task.Run(()=>BranchApply.Apply(branch,origin,row.File,backup));done++;row.Check.IsChecked=false;row.Check.IsEnabled=false;}
+                try
+                {
+                    var selected=partials.GetValueOrDefault(row.File.Relative);
+                    var after=await Task.Run(()=>BranchApply.Apply(branch,origin,row.File,backup,selected));
+                    done++;row.Check.IsChecked=false;row.Check.IsEnabled=false;
+                    reviewed.Files.Add(new ReviewedEdit(row.File.Relative,row.File.Before,after));
+                    try{await Task.Run(()=>EditPreviewUndo.Record(store.Root,reviewed));}
+                    catch(Exception error) when(error is IOException or UnauthorizedAccessException)
+                    {errors.Add("Undo entry could not be saved for "+row.File.Relative+": "+error.Message);}
+                }
                 catch(Exception error){errors.Add(row.File.Relative+" · "+error.Message);}
+            }
+            if(current.AutonomousCopy&&done>0){
+                try{origin=await Task.Run(()=>BranchApply.Advance(branch,origin,reviewed.Files));}
+                catch(Exception error){errors.Add("Files applied. Could not refresh the comparison. Start a new copy. "+error.Message);}
             }
             writing=false;
             files.IsEnabled=true;

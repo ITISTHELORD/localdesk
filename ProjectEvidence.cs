@@ -6,6 +6,7 @@ namespace LocalDesk;
 public record VerifiedFile(string Path, string Change, string? Diff)
 {
     public string? AfterHash { get; init; }
+    public string? ArchiveMatch { get; init; }
     public string? BeforeSnapshot { get; init; }
     public string? AfterSnapshot { get; init; }
     public bool Undone { get; set; }
@@ -18,6 +19,9 @@ public record BuildResult(int ExitCode, string LogPath)
 public sealed class ProjectEvidence
 {
     internal const int ReviewSizeLimit = 256 * 1024;
+    internal const int FileLimit = 20000, FolderLimit = 10000;
+    internal const long HashBudget = 1024L * 1024 * 1024;
+    const long SnapshotBudget = 64L * 1024 * 1024;
     private record Stamp(string Hash, byte[]? Bytes);
     private readonly Dictionary<string, Stamp> before;
     private readonly string root;
@@ -25,6 +29,7 @@ public sealed class ProjectEvidence
     private readonly bool scanProject;
     private readonly string[] attachments;
     public bool ScansProject => scanProject;
+    internal bool CanCompareProject=>scanProject&&!beforeLimited&&attachments.Length==0;
     public bool Limited { get; private set; }
 
     public ProjectEvidence(string root, string defaultFolder, IEnumerable<string> attachments)
@@ -97,7 +102,7 @@ public sealed class ProjectEvidence
             if (old == null && beforeLimited && !attachments.Contains(path, StringComparer.OrdinalIgnoreCase)) continue;
             if (old?.Hash == current?.Hash || (current == null && (Limited || File.Exists(path)))) continue;
             var kind = old == null ? "Added" : current == null ? "Deleted" : "Modified";
-            var result = new VerifiedFile(path, kind, Preview(Decode(old?.Bytes), Decode(current?.Bytes)));
+            var result = new VerifiedFile(path, kind, Preview(Decode(old?.Bytes), Decode(current?.Bytes))) { AfterHash=current?.Hash };
             if (snapshots != null && changes.Count < 80 &&
                 (old == null || old.Bytes != null) && (current == null || current.Bytes != null))
             {
@@ -119,7 +124,7 @@ public sealed class ProjectEvidence
             }
             changes.Add(result);
         }
-        return changes;
+        return snapshots!=null&&scanProject?ArchiveAdditionEvidence.Classify(root,changes):changes;
     }
 
     internal Dictionary<string, string> ProgressStamp(bool starting = false) =>
@@ -130,7 +135,7 @@ public sealed class ProjectEvidence
         var files = new Dictionary<string, Stamp>(StringComparer.OrdinalIgnoreCase);
         var paths = attachments.AsEnumerable();
         if (scanProject) paths = paths.Concat(ProjectPaths());
-        long total = 0;
+        long total = 0, retained = 0;
         foreach (var path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             try
@@ -138,7 +143,7 @@ public sealed class ProjectEvidence
                 var info = new FileInfo(path);
                 if (!info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
                 if (info.Length > 48L * 1024 * 1024) { Limited = true; continue; }
-                if (files.Count >= 3000 || total + info.Length > 192L * 1024 * 1024)
+                if (files.Count >= FileLimit || total + info.Length > HashBudget)
                 {
                     Limited = true;
                     break;
@@ -146,9 +151,13 @@ public sealed class ProjectEvidence
                 using var stream = info.Open(FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 byte[]? bytes = null;
                 string hash;
-                if (keepBytes && info.Length <= ReviewSizeLimit && AttachedFiles.IsText(path))
+                // Hash every tracked file. Limit the optional inline diff cache separately
+                // so a directory of generated JSON cannot exhaust model memory.
+                long cacheLimit = path.EndsWith(".json",StringComparison.OrdinalIgnoreCase) ? SnapshotBudget/4 : SnapshotBudget;
+                if (keepBytes && info.Length <= ReviewSizeLimit && retained+info.Length<=cacheLimit && AttachedFiles.IsText(path))
                 {
                     bytes = new byte[(int)info.Length];
+                    retained+=bytes.Length;
                     stream.ReadExactly(bytes);
                     if (stream.ReadByte() != -1) { Limited = true; continue; }
                     hash = Convert.ToHexString(SHA256.HashData(bytes));
@@ -165,13 +174,13 @@ public sealed class ProjectEvidence
 
     private IEnumerable<string> ProjectPaths()
     {
-        var excluded = new HashSet<string>([".git", ".svn", ".vs", "node_modules", "obj", "vendor", "packages", ".venv"], StringComparer.OrdinalIgnoreCase);
+        var excluded = new HashSet<string>([".git", ".svn", ".vs", "node_modules", "target", "obj", "vendor", "packages", ".venv"], StringComparer.OrdinalIgnoreCase);
         var folders = new Stack<string>();
         folders.Push(root);
         var seen = 0;
         while (folders.TryPop(out var folder))
         {
-            if (++seen > 2000) { Limited = true; yield break; }
+            if (++seen > FolderLimit) { Limited = true; yield break; }
             string[] files, dirs;
             try
             {
@@ -223,18 +232,32 @@ public sealed class ProjectEvidence
 
     private static string Short(string line) => line.Length > 450 ? line[..450] + "…" : line;
 
-    public static Task<BuildResult> Build(string project, string workingFolder, string logPath, CancellationToken ct) =>
-        RunDotnet(workingFolder, ["build", project, "-c", "Release", "--nologo"], logPath, ct);
-
-    public static async Task<BuildResult> RunDotnet(string workingFolder, IReadOnlyList<string> args, string logPath, CancellationToken ct)
+    internal static bool IsCargo(string path) => string.Equals(Path.GetFileName(path),"Cargo.toml",StringComparison.OrdinalIgnoreCase);
+    internal static (string Command,string[] Args) BuildSpec(string target)
     {
-        var start = new ProcessStartInfo("dotnet")
+        if(!IsCargo(target))return ("dotnet",["build",target,"-c","Release","--nologo"]);
+        string cargo=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".cargo","bin","cargo.exe");
+        if(!File.Exists(cargo))throw new IOException("Cargo was not found in the current user's Rust installation.");
+        return (cargo,["check","--locked","--offline","--manifest-path",target]);
+    }
+    public static Task<BuildResult> Build(string project, string workingFolder, string logPath, CancellationToken ct) {
+        var spec=BuildSpec(project);
+        return RunCheckProcess(spec.Command,workingFolder,spec.Args,logPath,ct);
+    }
+
+    public static Task<BuildResult> RunDotnet(string workingFolder, IReadOnlyList<string> args, string logPath, CancellationToken ct) =>
+        RunCheckProcess("dotnet", workingFolder, args, logPath, ct);
+
+    internal static async Task<BuildResult> RunCheckProcess(string executable, string workingFolder, IReadOnlyList<string> args, string logPath, CancellationToken ct)
+    {
+        var start = new ProcessStartInfo(executable)
         {
             WorkingDirectory = workingFolder, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true
         };
         foreach(var arg in args)start.ArgumentList.Add(arg);
-        using var process = Process.Start(start) ?? throw new IOException("Could not start dotnet.");
+        start.Environment.Remove("NODE_OPTIONS");
+        using var process = Process.Start(start) ?? throw new IOException("Could not start " + executable + ".");
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
         try { await process.WaitForExitAsync(ct); }
@@ -243,7 +266,7 @@ public sealed class ProjectEvidence
         var stdout = await output;
         await File.WriteAllTextAsync(logPath, stdout + "\n" + await errors, ct);
         var executables = new List<string>();
-        if (process.ExitCode == 0)
+        if (process.ExitCode == 0 && executable == "dotnet")
         {
             foreach (var line in stdout.Split('\n'))
             {

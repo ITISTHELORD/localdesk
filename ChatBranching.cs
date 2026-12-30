@@ -12,7 +12,7 @@ static class ChatBranching
         text.Replace(original, copy, StringComparison.OrdinalIgnoreCase)
             .Replace(original.Replace('\\', '/'), copy.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase);
 
-    public static Conversation Copy(Conversation chat, int count, string? projectSource, string data, CancellationToken ct)
+    public static Conversation Copy(Conversation chat, int count, string? projectSource, string data, CancellationToken ct,bool sourceOnly=false)
     {
         var branch = new Conversation
         {
@@ -22,8 +22,9 @@ static class ChatBranching
         };
         if (projectSource != null)
         {
+            if(chat.QwenProject&&!chat.FromPhone)DesktopWorkflow.Copy(chat,branch);
             var destination = Path.Combine(data, "branches", branch.Id, Path.GetFileName(Path.TrimEndingDirectorySeparator(projectSource)));
-            ModelComparison.CopyProject(projectSource, destination, ct);
+            ModelComparison.CopyProject(projectSource, destination, ct,sourceOnly);
             BranchApply.CaptureOrigin(projectSource, destination, ct);
             branch.Project = branch.BranchFolder = destination;
         }
@@ -32,6 +33,8 @@ static class ChatBranching
             ct.ThrowIfCancellationRequested();
             var clone = JsonSerializer.Deserialize<ChatMessage>(JsonSerializer.Serialize(message))!;
             clone.Marker = Guid.NewGuid().ToString("N");
+            clone.RetryOf = null;
+            clone.CheckSetup = null;
             // A branch is a new run. History is context, with its old operation links disabled.
             clone.Artifacts.Clear();
             clone.VerifiedFiles.Clear();

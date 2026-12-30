@@ -92,18 +92,30 @@ public sealed partial class OllamaClient
             if (MemoryBudget.Enabled) throw new ModelMemoryBudgetException("This connection does not report memory. Set both budgets to zero to use it.");
             return;
         }
+        ReadProfiles();
         var runtime=RuntimeModel(model);
-        using(var existing=await Post("/api/show",new{model=runtime},ct))
+        var catalog=JsonNode.Parse(await Http.GetStringAsync("/api/tags",ct))?["models"]?.AsArray();
+        string? Digest(string name) => catalog?.FirstOrDefault(entry=>entry?["name"]?.ToString()==name)?["digest"]?.ToString();
+        var sourceDigest=Digest(model);
+        var aliasDigest=Digest(runtime);
+        var key=(Http.BaseAddress!.ToString(),runtime);
+        var reuse=sourceDigest!=null && aliasDigest!=null &&
+            runtimeProfiles.TryGetValue(key,out var saved) && saved==(sourceDigest,aliasDigest,contextTokens);
+        if(!reuse)
         {
-            var parameters=existing.IsSuccessStatusCode?JsonNode.Parse(await existing.Content.ReadAsStringAsync(ct))?["parameters"]?.ToString()??"":"";
-            if(!System.Text.RegularExpressions.Regex.IsMatch(parameters,@"(?m)^num_ctx\s+"+contextTokens+@"\s*$"))
+            if(aliasDigest!=null)
             {
-                if(existing.IsSuccessStatusCode){using var unload=await Post("/api/generate",new{model=runtime,keep_alive=0},ct);await Check(unload,ct);}
-
+                using var unload=await Post("/api/generate",new{model=runtime,keep_alive=0},ct);
+                await Check(unload,ct);
             }
+            using(var create=await Post("/api/create",new{model=runtime,from=model,stream=false,parameters=new{num_ctx=contextTokens}},ct))await Check(create,ct);
+            catalog=JsonNode.Parse(await Http.GetStringAsync("/api/tags",ct))?["models"]?.AsArray();
+            aliasDigest=Digest(runtime);
+            if(sourceDigest!=null && aliasDigest!=null){runtimeProfiles[key]=(sourceDigest,aliasDigest,contextTokens);SaveProfiles();}
         }
-        using(var create=await Post("/api/create",new{model=runtime,from=model,stream=false,parameters=new{num_ctx=contextTokens}},ct))await Check(create,ct);
-        using var load=await Post("/api/generate",new{model=runtime,keep_alive="10m",options=new{num_ctx=contextTokens}},ct);
+        if(reuse&&KeepAliveMinutes>0&&IsWarm(await ResourceReader.Residents(Http,ct),runtime,contextTokens))
+        {await EnforceMemoryBudget(model,ct);return;}
+        using var load=await Post("/api/generate",new{model=runtime,keep_alive=KeepAliveMinutes==0?"1m":KeepAlive,options=new{num_ctx=contextTokens}},ct);
         await Check(load,ct);
         await EnforceMemoryBudget(model, ct);
     }
@@ -124,36 +136,42 @@ public sealed partial class OllamaClient
     }
     public async Task<HttpResponseMessage> Post(string route,object body,CancellationToken ct)=>await Http.SendAsync(new HttpRequestMessage(HttpMethod.Post,route){Content=new StringContent(JsonSerializer.Serialize(body),Encoding.UTF8,"application/json")},HttpCompletionOption.ResponseHeadersRead,ct);
     public static async Task Check(HttpResponseMessage response,CancellationToken ct){if(!response.IsSuccessStatusCode){var body=await response.Content.ReadAsStringAsync(ct);throw new Exception(JsonNode.Parse(body)?["error"]?.ToString()??body);}}
-    public async Task Chat(Conversation chat,Action<string> chunk,CancellationToken ct,bool? thinking = null)
+    internal string? LastChatFinishReason {get;private set;}
+    public async Task Chat(Conversation chat,Action<string> chunk,CancellationToken ct,bool? thinking = null,int? outputLimit=null,JsonObject? responseSchema=null)
     {
+        LastChatFinishReason=null;
         if (Compatible) { await CompatibleChat(chat, chunk, ct); return; }
-        var messages=new List<object>{new{role="system",content="You are a helpful local assistant. Be direct and accurate. Describe image details carefully. You have no file-editing tools in Chat mode; do not claim you changed files."}};
-        if(chat.ContextSummary.Length>0)messages.Add(new{role="user",content="Carry-forward notes: "+chat.ContextSummary});
-        if (chat.DocumentContext is { } sources) messages.Insert(0, new { role = "system", content = DocumentInstructions + sources });
-        var recent=chat.Messages.Skip(chat.CompactedMessageCount).Where(m=>m.Text.Length>0||m.Images.Count>0).ToList();
-        foreach(var m in recent){if(m.Role=="assistant"&&m.Text.Length==0)continue;messages.Add(new{role=m.Role,content=m.Text+AttachedFiles.Context(m.Files,false),images=m.Images.Where(File.Exists).Select(p=>Convert.ToBase64String(File.ReadAllBytes(p))).ToArray()});}
-        var request=JsonSerializer.SerializeToNode(new{model=RuntimeModel(chat.Model),messages,stream=true,think=thinking??chat.Thinking,keep_alive="10m",options=new{num_ctx=chat.ContextTokens,num_predict=chat.OutputTokens,temperature=0.6,top_k=20,top_p=0.95,min_p=0,repeat_penalty=1}})!.AsObject();
+        var messages=await ChatContextInspector.Messages(chat,Http.BaseAddress?.IsLoopback==true,DocumentInstructions,false,ct);
+        var request=JsonSerializer.SerializeToNode(new{model=RuntimeModel(chat.Model),messages,stream=true,think=thinking??chat.Thinking,keep_alive=KeepAlive,options=new{num_ctx=chat.ContextTokens,num_predict=Math.Clamp(outputLimit??chat.OutputTokens,1,chat.OutputTokens),temperature=0.6,top_k=20,top_p=0.95,min_p=0,repeat_penalty=1}})!.AsObject();
+        if(responseSchema!=null)request["format"]=responseSchema.DeepClone();
+        MessageCompatibility.Normalize(request);
+        (chat.Sampling??new SamplingProfile()).Apply(request["options"]!.AsObject());
         var context=new ContextCompaction(this){Chat=chat};context.Usage+=value=>ContextUsed?.Invoke(value);context.Status+=value=>Status?.Invoke(value);var promptEstimate=await context.Prepare(request,ct);
+        MessageCompatibility.Normalize(request);
         using var response=await Post("/api/chat",request,ct);
         await Check(response,ct);using var reader=new StreamReader(await response.Content.ReadAsStreamAsync(ct));
         var meter=new GenerationMeter(value=>Speed?.Invoke(value));
-        var outputEstimate=0;var chunks=0;
-        while(await reader.ReadLineAsync(ct) is {} line)
+        var outputEstimate=0;var chunks=0;var done=false;var started=false;
+        while(await InferenceReliability.ReadLine(reader,ct,started) is {} line)
         {
-            if(string.IsNullOrWhiteSpace(line))continue;var data=JsonNode.Parse(line);
+            if(string.IsNullOrWhiteSpace(line))continue;started=true;var data=JsonNode.Parse(line);
             if(data?["error"]!=null)throw new Exception(data["error"]!.ToString());
             var text=data?["message"]?["content"]?.GetValue<string>();
             if(string.IsNullOrEmpty(text)&&!string.IsNullOrEmpty(data?["message"]?["thinking"]?.ToString()))meter.Tick();
             if(!string.IsNullOrEmpty(text)){meter.Tick();chunk(text);outputEstimate+=Math.Max(1,(int)Math.Ceiling(text.Length/2.5));if(++chunks%16==0)context.Report(promptEstimate+outputEstimate,true);}
             if(data?["done"]?.GetValue<bool>()==true)
             {
+                LastChatFinishReason=data["done_reason"]?.ToString();
                 var count=data["eval_count"]?.GetValue<int>();var ns=data["eval_duration"]?.GetValue<double>();
                 meter.Complete(count,ns is >0?ns/1e9:null,ns is not >0);
                 var readNs=data["prompt_eval_duration"]?.GetValue<double>();
                 Inference?.Invoke(new((readNs??0)/1e9,(ns??0)/1e9,readNs==null||ns==null));
                 context.Report((data["prompt_eval_count"]?.GetValue<int>()??0)+(count??0),false);
+                done=true;
+                break;
             }
         }
+        InferenceReliability.RequireCompletion(done);
     }
 }
 
@@ -167,8 +185,20 @@ public sealed class LocalBridge : IDisposable
     public Func<string, string?>? ArchiveToolOutput { get; set; }
     readonly HttpListener listener;readonly OllamaClient client;readonly CancellationTokenSource lifetime=new();
     public ConcurrentDictionary<string,List<string>> Images {get;}=new();
+    internal long LastInferenceActivity;
+    internal int ActiveApprovals;
+    void PulseInference() => Interlocked.Exchange(ref LastInferenceActivity, Stopwatch.GetTimestamp());
+
+    async Task<bool> ReviewCalls(ToolReviewGate gate, IEnumerable<ToolProposal> proposals, CancellationToken ct, bool answerOnly)
+    {
+        Interlocked.Increment(ref ActiveApprovals);
+        try { return await gate.Allow(proposals, ct, answerOnly); }
+        finally { PulseInference(); Interlocked.Decrement(ref ActiveApprovals); }
+    }
+
     public CancellationToken ActiveCancellation {get;set;}
     public string BaseUrl {get;}
+    internal Action<JsonArray>? ObserveProjectHistory {get;set;}
     public ToolReviewGate? ReviewGate { get; set; }
     public bool AnswerOnly { get; set; }
     public bool Thinking { get; set; }
@@ -206,6 +236,7 @@ public sealed class LocalBridge : IDisposable
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token,ActiveCancellation);var ct=linked.Token;
         var gate = ReviewGate;
         var answerOnly = AnswerOnly;
+        bool responseStreaming=false;
         try
         {
             string body;using(var reader=new StreamReader(context.Request.InputStream))body=await reader.ReadToEndAsync(ct);
@@ -213,7 +244,8 @@ public sealed class LocalBridge : IDisposable
             int promptEstimate = 0;
             if(body.Length>0&&context.Request.Url!.AbsolutePath.Contains("chat/completions"))
             {
-                var data=JsonNode.Parse(body)!.AsObject();data["model"]=OllamaClient.RuntimeModel(Model);data["think"]=Thinking;if(!Thinking)data["reasoning_effort"]="none";else data.Remove("reasoning_effort");data["max_tokens"]=Math.Min(data["max_tokens"]?.GetValue<int>()??OutputTokens,OutputTokens);data["temperature"]=0.6;data["top_p"]=0.95;data["top_k"]=20;data["min_p"]=0;
+                PulseInference();
+                var data=JsonNode.Parse(body)!.AsObject();data["model"]=OllamaClient.RuntimeModel(Model);data["think"]=Thinking;if(!Thinking)data["reasoning_effort"]="none";else data.Remove("reasoning_effort");data["max_tokens"]=Math.Min(data["max_tokens"]?.GetValue<int>()??OutputTokens,OutputTokens);(Window.Chat.Sampling??new SamplingProfile()).Apply(data);
                 LimitResearchTools(data, gate?.WebLimitReached == true, answerOnly);
                 if(data["stream"]?.GetValue<bool>()==true)data["stream_options"]=new JsonObject{["include_usage"]=true};
                 foreach(var message in data["messages"]?.AsArray()??[])
@@ -228,6 +260,10 @@ public sealed class LocalBridge : IDisposable
                         foreach(var path in pair.Value.Where(File.Exists)){var mime=Path.GetExtension(path).ToLowerInvariant() switch{".jpg" or ".jpeg"=>"image/jpeg",".webp"=>"image/webp",_=>"image/png"};blocks.Add(new JsonObject{["type"]="image_url",["image_url"]=new JsonObject{["url"]=$"data:{mime};base64,"+Convert.ToBase64String(File.ReadAllBytes(path))}});}
                     }
                     message!["content"]=blocks;
+                }
+                if(data["messages"] is JsonArray history){
+                    ObserveProjectHistory?.Invoke(history);
+                    ct.ThrowIfCancellationRequested();
                 }
                 ToolOutputArchive.Clip(data,Window.Budget,ArchiveToolOutput??(_=>null));
                 MessageCompatibility.Normalize(data);
@@ -253,7 +289,8 @@ public sealed class LocalBridge : IDisposable
             context.Response.StatusCode=(int)response.StatusCode;context.Response.ContentType=response.Content.Headers.ContentType?.ToString()??"application/json";
             if(response.IsSuccessStatusCode&&response.Content.Headers.ContentType?.MediaType=="text/event-stream")
             {
-                var meter=new GenerationMeter(value=>Speed?.Invoke(value));int? tokens=null;var outputEstimate=0;var chunks=0;
+                responseStreaming=true;
+                var meter=new GenerationMeter(value=>Speed?.Invoke(value));int? tokens=null;var outputEstimate=0;var chunks=0;bool complete=false,started=false;
                 var calls = new ToolReviewGate.StreamCalls();
                 var withheld = new StringBuilder();
                 async Task Write(string text)
@@ -262,11 +299,20 @@ public sealed class LocalBridge : IDisposable
                     await context.Response.OutputStream.FlushAsync(ct);
                 }
                 using var reader=new StreamReader(await response.Content.ReadAsStreamAsync(ct));
-                while(await reader.ReadLineAsync(ct) is {} line)
+                while(await InferenceReliability.ReadLine(reader,ct,started) is {} line)
                 {
+                    if(line.StartsWith("data:",StringComparison.Ordinal)&&line[5..].Trim()=="[DONE]")
+                    {
+                        complete=true;
+                        if(calls.HasCalls)withheld.Append("data: [DONE]\n\n");else await Write("data: [DONE]\n\n");
+                        break;
+                    }
                     if(line.StartsWith("data: ")&&line!="data: [DONE]")
                     {
+                        PulseInference();
+                        started=true;
                         var data=JsonNode.Parse(line[6..]);
+                        if(data?["error"]!=null)throw new IOException(data["error"]!.ToString());
                         var choices=data?["choices"]?.AsArray();
                         if(gate!=null)calls.Add(choices);
                         var delta=choices?.FirstOrDefault()?["delta"];
@@ -274,14 +320,15 @@ public sealed class LocalBridge : IDisposable
                         if(data?["usage"]?["completion_tokens"] is {} count)tokens=count.GetValue<int>();
                         if(data?["usage"]?["prompt_tokens"] is {} prompt)Window.Report(prompt.GetValue<int>()+(tokens??0),false);
                     }
-                    if (calls.HasCalls) withheld.Append(line).Append('\n');
+                    if (calls.HasCalls){withheld.Append(line).Append('\n');if(withheld.Length>8_000_000)throw new IOException("Tool response exceeded the safe review buffer.");}
                     else await Write(line+"\n");
                 }
+                InferenceReliability.RequireCompletion(complete);
                 var inferenceSeconds=inferenceWatch.Elapsed.TotalSeconds;
                 Inference?.Invoke(new(firstOutput??inferenceSeconds,firstOutput.HasValue?inferenceSeconds-firstOutput.Value:0,true));
                 if (gate != null && calls.HasCalls)
                 {
-                    if (await gate.Allow(calls.Proposals(), ct, answerOnly)) await Write(withheld.ToString());
+                    if (await ReviewCalls(gate, calls.Proposals(), ct, answerOnly)) await Write(withheld.ToString());
                     else
                     {
                         var stop = new { id = "localdesk-review", @object = "chat.completion.chunk", choices = new[]
@@ -304,7 +351,7 @@ public sealed class LocalBridge : IDisposable
                     if(gate!=null && data?["choices"] is JsonArray choices)
                     {
                         var proposed=choices.SelectMany(choice=>choice?["message"]?["tool_calls"] is JsonArray calls ? ToolReviewGate.ReadCalls(calls) : []);
-                        if(!await gate.Allow(proposed,ct,answerOnly))
+                        if(!await ReviewCalls(gate, proposed,ct,answerOnly))
                         {
                             foreach(var choice in choices.OfType<JsonObject>())
                             {
@@ -318,7 +365,7 @@ public sealed class LocalBridge : IDisposable
                 await context.Response.OutputStream.WriteAsync(bytes,ct);
             }
         }
-        catch(Exception e){try{context.Response.StatusCode=502;var bytes=Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new{error=new{message=e is OperationCanceledException?"Stopped":e.Message}}));await context.Response.OutputStream.WriteAsync(bytes);}catch{}}
+        catch(Exception e){if(responseStreaming){try{context.Response.Abort();}catch{}return;}try{context.Response.StatusCode=502;var bytes=Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new{error=new{message=e is OperationCanceledException?"Stopped":e.Message}}));await context.Response.OutputStream.WriteAsync(bytes);}catch{}}
         finally{try{context.Response.Close();}catch{}}
     }
 
@@ -382,20 +429,32 @@ public sealed class AgentClient : IDisposable
     public event Action<string,string>? Update;
     public event Action<double>? ToolFinished;
     public event Action<string>? ToolCheckpoint;
+    public event Action<string,string,string>? ToolProgress;
     private Action<JsonElement>? observeTool;
+    private LocalBridge? activeBridge;
+    private long lastAgentActivity;
     private bool guarded;
-    public sealed class LoopException(string reason) : Exception(reason);
+    public sealed class LoopException(string reason, bool modelFailure = false) : Exception(reason)
+    {
+        internal bool ModelFailure { get; } = modelFailure;
+    }
     string? sessionId;bool replaying;
     public string? SessionId=>sessionId;
     public string Key {get;private set;}="";
     public async Task Start(Conversation chat,LocalBridge bridge,string dataRoot,CancellationToken ct)
     {
-        Dispose();bridge.Model=chat.Model;guarded=bridge.ReviewGate!=null;bridge.OutputTokens=chat.OutputTokens;bridge.Window.Chat=chat;Key=chat.Id+"|"+chat.Model+"|"+chat.Project+"|"+chat.ContextTokens+"|"+chat.OutputTokens;
+        Dispose();activeBridge=bridge;bridge.Model=chat.Model;guarded=bridge.ReviewGate!=null;bridge.OutputTokens=chat.OutputTokens;bridge.Window.Chat=chat;Key=chat.Id+"|"+chat.Model+"|"+chat.Project+"|"+chat.ContextTokens+"|"+chat.OutputTokens;
         var state=Path.Combine(dataRoot,"cline");Directory.CreateDirectory(Path.Combine(state,"settings"));
         var settings=new{version=1,lastUsedProvider="openai-compatible",modes=new{},providers=new Dictionary<string,object>{["openai-compatible"]=new{settings=new{provider="openai-compatible",apiKey="local-only",model=chat.Model,baseUrl=bridge.BaseUrl,contextWindow=chat.ContextTokens,maxTokens=chat.OutputTokens,capabilities=new[]{"tools","vision","streaming"},reasoning=new{enabled=false,effort="none"}},tokenSource="manual",updatedAt=DateTime.UtcNow.ToString("O")}}};
         File.WriteAllText(Path.Combine(state,"settings","providers.json"),JsonSerializer.Serialize(settings));
-        var exe=Path.Combine(AppContext.BaseDirectory,"runtime","cline.exe");if(!File.Exists(exe))throw new Exception("Cline runtime is missing from the runtime folder.");
-        var start=new ProcessStartInfo(exe){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,WorkingDirectory=chat.Project};
+        var exe=Path.Combine(PreviewAssets.Runtime,"cline.exe");if(!File.Exists(exe))throw new Exception("Cline runtime is missing from the runtime folder.");
+        var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        var start = new ProcessStartInfo(exe)
+        {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = chat.Project,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardInputEncoding = utf8, StandardOutputEncoding = utf8, StandardErrorEncoding = utf8
+        };
         foreach(var arg in new[]{"--acp","--provider","openai-compatible","--model",chat.Model,"--data-dir",state,"--thinking","none","--auto-approve","true"})start.ArgumentList.Add(arg);
         start.Environment["CLINE_PROVIDER"]="openai-compatible";start.Environment["CLINE_MODEL"]=chat.Model;
         start.Environment["CLINE_API_KEY"]="local-only";
@@ -427,6 +486,8 @@ public sealed class AgentClient : IDisposable
                 if(method.GetString()=="session/update")
                 {
                     if(replaying)continue;var update=root.GetProperty("params").GetProperty("update");var kind=update.GetProperty("sessionUpdate").GetString();
+                    if(kind is "agent_message_chunk" or "agent_thought_chunk" or "tool_call" or "tool_call_update")
+                        Interlocked.Exchange(ref lastAgentActivity, Stopwatch.GetTimestamp());
                     if(kind is "tool_call" or "tool_call_update") observeTool?.Invoke(update);
                     if(kind=="agent_message_chunk"&&update.TryGetProperty("content",out var content)&&content.TryGetProperty("text",out var text))Update?.Invoke("text",text.GetString()??"");
                     else if(kind=="tool_call")
@@ -464,6 +525,11 @@ public sealed class AgentClient : IDisposable
         var toolClocks = new Dictionary<string,long>();
         var descriptions = new Dictionary<string,string>();
         string? reason = null;
+        bool idlePause = false;
+        string? lastSuccess = null;
+        int runningTools = 0;
+        var bridge = activeBridge;
+        Interlocked.Exchange(ref lastAgentActivity, Stopwatch.GetTimestamp());
         observeTool = update =>
         {
             if (update.GetProperty("sessionUpdate").GetString() == "tool_call")
@@ -478,10 +544,21 @@ public sealed class AgentClient : IDisposable
             }
             if(update.TryGetProperty("toolCallId",out var toolId)&&toolId.GetString() is { } id)
             {
-                toolClocks.TryAdd(id,Stopwatch.GetTimestamp());
-                if(update.TryGetProperty("title",out var toolTitle) && toolTitle.GetString() is { } label)descriptions[id]=label;
+                if(toolClocks.TryAdd(id,Stopwatch.GetTimestamp())) Interlocked.Increment(ref runningTools);
+                if(update.TryGetProperty("title",out var toolTitle) && toolTitle.GetString() is { } label){
+                    if(update.TryGetProperty("locations",out var places)&&places.ValueKind==JsonValueKind.Array&&places.GetArrayLength()>0&&
+                        places[0].TryGetProperty("path",out var location)&&location.GetString() is {} file){
+                        var name=Path.GetFileName(file);
+                        if(name.Length>0&&!label.Contains(name,StringComparison.OrdinalIgnoreCase))label+=" · "+name;
+                    }
+                    descriptions[id]=label;
+                }
+                ToolProgress?.Invoke(id,descriptions.GetValueOrDefault(id,"Tool"),update.TryGetProperty("status",out var phase)?phase.GetString()??"in_progress":"in_progress");
                 if(update.TryGetProperty("status",out var status)&&status.GetString() is "completed" or "failed"&&completed.Add(id))
                 {
+                    Interlocked.Decrement(ref runningTools);
+                    if(status.GetString()=="completed")
+                        Volatile.Write(ref lastSuccess, descriptions.GetValueOrDefault(id,"tool"));
                     ToolFinished?.Invoke(Stopwatch.GetElapsedTime(toolClocks[id]).TotalSeconds);
                     ToolCheckpoint?.Invoke(status.GetString()+" · "+descriptions.GetValueOrDefault(id,"tool"));
                     reason??=loop.Outcome(status.GetString()!);
@@ -494,17 +571,29 @@ public sealed class AgentClient : IDisposable
         };
         try
         {
-            var result = await Request("session/prompt", new { sessionId, prompt = new[] { new { type = "text", text = prompt } } }, request.Token);
+            var pendingTurn = Request("session/prompt", new { sessionId, prompt = new[] { new { type = "text", text = prompt } } }, request.Token);
+            while (!pendingTurn.IsCompleted && bridge != null)
+            {
+                try { await pendingTurn.WaitAsync(TimeSpan.FromSeconds(5), request.Token); break; }
+                catch (TimeoutException) when (!pendingTurn.IsCompleted) { }
+                var latest = Math.Max(Volatile.Read(ref lastAgentActivity), Volatile.Read(ref bridge.LastInferenceActivity));
+                if (!AgentStall.IsIdle(Stopwatch.GetElapsedTime(latest), Volatile.Read(ref bridge.ActiveApprovals), Volatile.Read(ref runningTools))) continue;
+                idlePause = true;
+                reason = "No agent or backend progress for five minutes.";
+                request.Cancel();
+                break;
+            }
+            var result = await pendingTurn;
             if (result.TryGetProperty("stopReason", out var stop))
             {
                 if (stop.GetString() == "cancelled") throw new OperationCanceledException();
                 if (stop.GetString() is "max_turn_requests" or "max_tokens")
-                    throw new Exception("The agent reached its step or response limit before finishing.");
+                    throw new LoopException("The agent reached its step or response limit before finishing.", modelFailure: true);
             }
         }
         catch (OperationCanceledException) when (reason != null && !ct.IsCancellationRequested)
         {
-            throw new LoopException(reason);
+            throw new LoopException(AgentStall.WithLastAction(reason, Volatile.Read(ref lastSuccess)), modelFailure: !idlePause);
         }
         finally { observeTool = null; }
     }

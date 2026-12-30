@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="theme-color" content="#101519">
+<title>LocalDesk</title><link rel="apple-touch-icon" href="/icon.png"><link rel="manifest" href="/manifest.webmanifest"><link rel="stylesheet" href="/ui.css"><script defer src="/app.js"></script></head>
+<body>
+<header><div class="brand"><img src="/icon.png" alt="">LocalDesk</div><div class="row"><small id="live">Connecting</small><button class="stop" id="stop" hidden>■ Stop</button></div></header>
+<main id="pair" hidden>
+<div class="portrait"><img src="/icon.png" alt=""><p class="eyebrow">PERSONAL WORKSPACE</p><h1>Pair your iPhone</h1></div>
+<section id="install"><b>First, add LocalDesk to your Home Screen</b><p>In Safari tap Share, then Add to Home Screen. Turn on Open as Web App and tap Add. Open the new icon before pairing.</p><button id="browser">Use Safari instead</button></section>
+<form id="pairForm"><p>Enter the code shown in <strong>iPhone companion</strong> on your PC. It expires in 10 minutes.</p>
+<input id="code" type="text" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" autocomplete="one-time-code" placeholder="00000000" aria-label="Pairing code" required><button class="primary wide">Pair securely</button></form>
+<p id="pairInfo"></p><small>Private connection via Tailscale</small><button class="wide" id="retry">Reconnect</button>
+</main>
+<main id="desk" hidden>
+<div id="offline" class="warning" hidden>Connection lost. Check Tailscale and keep LocalDesk running on your PC. Reconnecting…</div>
+<button id="reviewBar" class="warning wide" hidden></button>
+<article id="home"><div class="title"><h1>Workspace</h1><button data-new="yes">＋ New</button></div>
+<section class="hero"><div class="line"><small id="phase" class="eyebrow"></small><small id="speed"></small></div><h2 id="title"></h2><p id="stat"></p><div id="meter"></div><div class="line"><button data-tab="chat" class="primary grow">Open chat</button><button id="resume" hidden>Resume</button><button data-tab="runs">Activity</button></div></section>
+<h3>Recent chats</h3><div id="chats" class="list"></div></article>
+<article id="chat" hidden><div class="title"><h1>Chat</h1><button data-new="yes">＋ New</button></div><button id="thread" class="thread wide" data-tab="home"></button><div id="messages"></div>
+<div class="compose"><textarea id="prompt" rows="3" maxlength="48000" placeholder="Ask LocalDesk or describe a change…" aria-label="Message"></textarea>
+<div class="line"><button id="queue">＋ Queue</button><button id="send" class="primary grow">Send ↑</button></div></div></article>
+<article id="runs" hidden><h1>Runs</h1><section><div class="line"><h2>Task queue</h2><button id="toggleQueue"></button></div><p id="queueInfo"></p><div id="jobs"></div></section>
+<section id="builds"><h2>Build checks</h2><p id="buildStatus"></p><div class="buttons"><button id="cargo">Use Cargo.toml</button><button data-tab="files">Pick file</button><button id="build">Check now</button><button id="log">Last log</button><button id="repair">Ask for fix</button><button id="noCheck">Disable</button></div>
+<label class="switch"><input type="checkbox" id="auto"> Request up to two repairs</label><p class="small">Only enable for trusted projects. Build scripts can run code. Each proposed action still needs approval.</p><pre id="result"></pre></section>
+<h3>File changes</h3><div id="changes"></div><h3>Recent activity</h3><div id="events"></div></article>
+<article id="files" hidden><h1>Project files</h1><p id="fileHint"></p><div class="line"><button id="up">↑ Up</button><button id="refreshFiles">Refresh</button></div><p id="path" class="mono"></p><div id="tree" class="list"></div><button id="setTarget" class="primary wide" hidden>Use for build checks</button><pre id="source"></pre></article>
+<article id="writer" hidden><div class="title"><h1>Writer’s Space</h1><button id="reloadPad">Reload</button></div><label>Writing task<select id="exercise"></select></label><textarea id="pad" rows="15" maxlength="120000" placeholder="Your draft or notes…" aria-label="Manuscript"></textarea><div class="line"><small id="words"></small><small id="saved"></small></div>
+<p class="small">Save updates the manuscript and enables recovery on this PC. Asking the model opens its suggestion in a new chat.</p><label>Local writing model<select id="writingModel"></select></label>
+<div class="line"><button id="savePad">Save to PC</button><button id="askWriter" class="primary grow">Save &amp; ask</button></div></article>
+<article id="system" hidden><h1>System</h1><section><h2>Windows PC</h2><div id="gpu" class="metric"></div><div id="ram" class="metric"></div><p id="resident"></p><p id="rate"></p></section>
+<section><h2>Model</h2><p id="activeModel"></p><select id="models" aria-label="Model"></select><div class="line"><button id="loadModel" class="primary grow">Select &amp; load</button><button id="unload">Unload</button></div><p class="small">Qwen4 preview starts on send in a project. Free its GPU memory first.</p></section>
+<section><h2>Notifications</h2><p id="alerts"></p><div class="line"><button id="enableAlerts">Enable &amp; test</button><button id="disableAlerts">Turn off</button></div><p class="small">Home Screen app only. Alerts use Apple Web Push and contain status only. Enable again after pairing a new session.</p></section>
+<button id="disconnect" class="wide danger">Forget this app</button><p class="small">LocalDesk Mobile 2.2.1 · Private via Tailscale</p></article>
+</main>
+<nav id="tabs" hidden></nav>
+<dialog id="newDialog"><h2>New conversation</h2><label>Workspace<select id="roots"></select></label><p class="small">Share folders from the iPhone companion panel on the PC. Selecting one starts Project agent.</p><label>Model<select id="newModel"></select></label><div class="line"><button data-close="yes">Cancel</button><button id="create" class="primary grow">Open</button></div></dialog>
+<dialog id="review"><div class="eyebrow">APPROVAL NEEDED</div><h2 id="proposal"></h2><p id="reviewContext"></p><pre id="args"></pre><p id="risk" class="small"></p><div class="line"><button data-close="yes">Later</button><button class="danger" id="deny">Decline</button><button class="primary grow" id="allow">Allow once</button></div></dialog>
+<dialog id="logDialog"><h2>Last build</h2><pre id="logText"></pre><button class="wide" data-close="yes">Close</button></dialog>
+<div id="toast" role="status" hidden></div></body></html>

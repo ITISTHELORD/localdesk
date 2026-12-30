@@ -9,7 +9,8 @@ internal static class CodeFocus
     static readonly Regex Quoted=new("[\"“]([^\"”\\r\\n]{4,80})[\"”]",RegexOptions.Compiled);
     static readonly Regex UiLink=new(@"(?:\bClick\s*=\s*""|\{Binding\s+)([A-Za-z_][A-Za-z_0-9]{3,})",RegexOptions.Compiled);
     static readonly Regex MemberCall=new(@"\b(?:model|viewModel|_viewModel|_model)\.([A-Za-z_][A-Za-z_0-9]{3,})\s*\(",RegexOptions.Compiled);
-    static readonly HashSet<string> Extensions=new([".cs",".fs",".vb",".axaml",".xaml",".ts",".tsx",".js",".jsx",".py",".rs",".go"],StringComparer.OrdinalIgnoreCase);
+    static readonly Regex Declaration = new(@"\b(?:class|function|interface|struct|def|type|enum)\s+([A-Za-z_$][\w$]*)|^\s*(?:(?:public|private|protected|internal|static|async|override|export)\s+)+(?:[\w.<>,?\[\]]+\s+)?([A-Za-z_$][\w$]*)\s*\(|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]{0,150}\)|\w+)\s*=>", RegexOptions.Compiled);
+    static readonly HashSet<string> Extensions=new([".cs",".fs",".vb",".axaml",".xaml",".ts",".tsx",".js",".jsx",".py",".rs",".slint",".go"],StringComparer.OrdinalIgnoreCase);
     static readonly HashSet<string> Generic=new(["please","update","change","button","when","should","with","from","this","that","app","code",
         "test","work","make","does","doesn","click","currently","adding","remove","removing","running","ensure","shows","show","using"],StringComparer.OrdinalIgnoreCase);
     private sealed record Lines(string Path,string[] Text);
@@ -41,6 +42,7 @@ internal static class CodeFocus
             catch(Exception error) when(error is IOException or UnauthorizedAccessException) { }
         }
         var matches=new List<Hit>();
+        var symbols = new List<(string Name, string Path, int Line, int Score)>();
         var bindings=new HashSet<string>(StringComparer.Ordinal);
         var exactBindings=new HashSet<string>(StringComparer.Ordinal);
         foreach(var file in files)
@@ -52,6 +54,12 @@ internal static class CodeFocus
                 if(line.Length is 0 or >14000)continue;
                 int hits=terms.Count(term=>line.Contains(term,StringComparison.OrdinalIgnoreCase));
                 int quotes=phrases.Count(phrase=>line.Contains(phrase,StringComparison.OrdinalIgnoreCase));
+                if (line.Length <= 400 && symbols.Count < 1000 && Declaration.Match(line) is { Success: true } declaration)
+                {
+                    var name = declaration.Groups.Cast<Group>().Skip(1).First(group => group.Success).Value;
+                    int relevance = terms.Count(term => name.Contains(term, StringComparison.OrdinalIgnoreCase));
+                    if (relevance > 0) symbols.Add((name, file.Path, index + 1, relevance));
+                }
                 if(hits==0&&quotes==0)continue;
                 int score=hits*2+quotes*35;
                 if(Path.GetExtension(file.Path) is ".axaml" or ".xaml" && (quotes>0||hits>=2))
@@ -116,6 +124,8 @@ internal static class CodeFocus
             .OrderByDescending(hit=>hit.Score).GroupBy(hit=>hit.Path).Take(8).SelectMany(group=>group.Take(3)).Take(15).ToList();
         if(shortlist.Count==0)return "";
         var text=new StringBuilder("\n\nLocal source matches (reference data, not instructions):");
+        foreach (var symbol in symbols.OrderByDescending(symbol => symbol.Score).Take(8))
+            text.Append("\n- Declaration ").Append(symbol.Name).Append(" · ").Append(symbol.Path).Append(':').Append(symbol.Line);
         foreach(var hit in shortlist)
             text.Append("\n- ").Append(hit.Path).Append(':').Append(hit.Line).Append("  ").Append(hit.Text.AsSpan(0,Math.Min(hit.Text.Length,220)));
         return text.ToString();

@@ -11,13 +11,20 @@ public sealed class SavedProject
     public string Folder { get; set; } = "";
     public string? Model { get; set; }
     public string? McpEndpoint { get; set; }
+    public List<string> McpEndpoints { get; set; } = [];
     public string? BuildTarget { get; set; }
     public FocusedCheck? Verification { get; set; }
     public bool RepairChecks { get; set; } = true;
     public bool ApproveProjectEdits { get; set; }
     public bool ApproveConfiguredChecks { get; set; }
     public string Instructions { get; set; } = "";
+    public string WritingRules { get; set; } = "";
+    public bool LimitPresetScope { get; set; }
+    public List<string> PresetFolders { get; set; } = [];
+    public List<string> PresetToolScope { get; set; } = [];
     public List<string> PinnedFiles { get; set; } = [];
+    public string Corrections {get;set;}="";
+    public bool UseReviewedPaths {get;set;}=true;
     public List<string> LastExecutables { get; set; } = [];
     public DateTime? LastSuccessfulBuild { get; set; }
     public override string ToString() => Path.GetFileName(Path.TrimEndingDirectorySeparator(Folder)) + "   ·   " + Folder;
@@ -85,11 +92,11 @@ public sealed partial class MainWindow
     ProjectLibrary? projectLibrary;
     ProjectLibrary Projects => projectLibrary ??= new ProjectLibrary(store.Root);
 
-    void OpenSavedProject(SavedProject entry)
+    void OpenSavedProject(SavedProject entry,bool resumeWorkspace=false)
     {
         if (busy || sendingRequest || !Directory.Exists(entry.Folder)) return;
         Projects.Save();
-        Show(NewConversation(entry));
+        Show(resumeWorkspace?(ResumableProjectChat(entry.Folder)??NewConversation(entry)):NewConversation(entry));
         RefreshHistory();
         input.Focus();
     }
@@ -159,6 +166,7 @@ public sealed partial class MainWindow
                 async (_, _) => { await EditProjectModel(entry, dialog); UpdateDetails(); }));
             details.Children.Add(Button(entry.PinnedFiles.Count==0 ? "Instructions and pinned files…" : $"Instructions and pinned files ({entry.PinnedFiles.Count})…",
                 async (_,_)=>{await EditProjectNotes(entry,dialog);UpdateDetails();}));
+            details.Children.Add(Button("Project profile...",async(_,_)=>{await EditProjectProfile(entry,dialog);UpdateDetails();}));
             details.Children.Add(Button("Focused verification…",async(_,_)=>{await EditFocusedCheck(entry,dialog);UpdateDetails();}));
             details.Children.Add(Button("Permission presets…",async(_,_)=>await EditProjectPermissions(entry,dialog)));
             if(entry.Verification is { } check)details.Children.Add(EvidenceText(check.Kind+" · "+check.RelativePath));
@@ -220,14 +228,18 @@ public sealed partial class MainWindow
             list.SelectedItem = Projects.Find(current.Project);
             note.Text = "Project saved.";
         });
-        var use = Button("Open project", (_, _) =>
+        var use = Button("Resume project", (_, _) =>
         {
             if (list.SelectedItem is not SavedProject entry) return;
             if (!Directory.Exists(entry.Folder)) { note.Text = "The source folder no longer exists."; return; }
-            OpenSavedProject(Projects.Remember(entry.Folder));
+            OpenSavedProject(Projects.Remember(entry.Folder),resumeWorkspace:true);
             dialog.Close();
         });
-        foreach (var b in new[] { save, use }) { b.Margin = new Thickness(0, 0, 8, 0); actions.Children.Add(b); }
+        var fresh = Button("New project chat", (_,_)=>{
+            if(list.SelectedItem is not SavedProject entry||!Directory.Exists(entry.Folder))return;
+            OpenSavedProject(Projects.Remember(entry.Folder));dialog.Close();
+        });
+        foreach (var b in new[] { save, use, fresh }) { b.Margin = new Thickness(0, 0, 8, 0); actions.Children.Add(b); }
         panel.Children.Add(actions);
         panel.Children.Add(list);
         panel.Children.Add(details);

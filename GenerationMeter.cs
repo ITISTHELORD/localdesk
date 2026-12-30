@@ -1,7 +1,12 @@
 using System.Diagnostics;
 namespace LocalDesk;
 
-public record GenerationSpeed(double TokensPerSecond, int Tokens, bool Estimated, bool Finished, bool TokenCountEstimated=false);
+public record GenerationSpeed(double TokensPerSecond, int Tokens, bool Estimated, bool Finished, bool TokenCountEstimated=false)
+{
+    public int InputTokens {get;init;}
+    public double InputSeconds {get;init;}
+    public bool InputEstimated {get;init;}
+}
 
 // Streaming chunks are only a live estimate. Replace their count with server usage at completion.
 public sealed class GenerationMeter(Action<GenerationSpeed> report)

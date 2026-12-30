@@ -27,13 +27,29 @@ public sealed partial class MainWindow
                     turn.Cancel();
                 };
             }
+            gate.ReadLoopDetected = reason =>
+            {
+                pause = AgentStall.WithLastAction(reason, activeCheckpoint?.LastCompletedTool);
+                turn.Cancel();
+            };
+            bool initial=true;
+            var monitor=projectMeter;
+            projectBridge.ObserveProjectHistory = history => {
+                monitor?.Observe(history,initial);
+                initial=false;
+                if(monitor?.Reason is not {} reason)return;
+                pause=reason;
+                turn.Cancel();
+            };
             try { await agent.Send(prompt, turn.Token); }
             catch (OperationCanceledException) when (pause != null && !ct.IsCancellationRequested)
             {
-                throw new AgentClient.LoopException(pause);
+                throw new AgentClient.LoopException(pause, modelFailure: monitor?.Reason==null && gate.RepeatedRead == null);
             }
             finally
             {
+                projectBridge.ObserveProjectHistory=null;
+                gate.ReadLoopDetected = null;
                 gate.ToolAllowed = null;
                 projectBridge.Window.BeforeAutomaticCompaction = null;
                 projectBridge.ActiveCancellation = previousCancellation;
@@ -65,7 +81,7 @@ public sealed partial class MainWindow
             projectBridge.AnswerOnly = false;
         }
         if (finalGate.Blocked != null || !HasAgentAnswer(reply, start))
-            throw new AgentClient.LoopException("The agent ended without a visible final answer. Any tool results are saved in Activity.");
+            throw new AgentClient.LoopException("The agent ended without a visible final answer. Any tool results are saved in Activity.", modelFailure: true);
         gate.ClearWebLimitBlock();
     }
 

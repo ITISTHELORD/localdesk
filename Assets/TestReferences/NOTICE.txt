@@ -1,0 +1,1 @@
+Compile-only reference assemblies from official signature-verified NuGet packages: xunit.assert 2.9.3; xunit.extensibility.core 2.9.3; xunit.abstractions 2.0.3. Copyright .NET Foundation and contributors; Apache-2.0. No runner installed. https://github.com/xunit/xunit and https://github.com/xunit/abstractions.xunit. See LICENSE-xunit.txt.

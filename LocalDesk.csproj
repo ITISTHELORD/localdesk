@@ -1,9 +1,33 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><OutputType>WinExe</OutputType><TargetFramework>net9.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>LocalDesk</AssemblyName><Version>1.3.0-beta.1</Version><ApplicationIcon>Assets/LocalDesk.ico</ApplicationIcon></PropertyGroup>
+  <PropertyGroup><OutputType>WinExe</OutputType><RestorePackagesWithLockFile>true</RestorePackagesWithLockFile><DefaultItemExcludes>$(DefaultItemExcludes);artifacts/**</DefaultItemExcludes><AllowUnsafeBlocks>true</AllowUnsafeBlocks><TargetFramework>net9.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>LocalDesk</AssemblyName><Version>2.4.1</Version><ApplicationIcon>Assets/LocalDesk.ico</ApplicationIcon></PropertyGroup>
   <ItemGroup><Content Include="Assets/LocalDesk.ico" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
-  <ItemGroup><Content Include="ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
-  <ItemGroup><PackageReference Include="PdfPig" Version="0.1.12" /><PackageReference Include="System.Speech" Version="9.0.0" /></ItemGroup>
-  <ItemGroup><PackageReference Include="Avalonia" Version="12.1.2"/><PackageReference Include="Avalonia.Desktop" Version="12.1.2"/><PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.2"/></ItemGroup>
+  <ItemGroup><Content Include="ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" /><Content Include="Assets/TestReferences/*.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" /></ItemGroup>
+  <ItemGroup><PackageReference Include="ICSharpCode.Decompiler" Version="10.1.1.8388" /><PackageReference Include="Microsoft.Data.Sqlite" Version="9.0.10" /><PackageReference Include="Microsoft.Playwright" Version="1.56.0" /><PackageReference Include="NAudio" Version="2.2.1" /><PackageReference Include="PdfPig" Version="0.1.12" /><PackageReference Include="System.Drawing.Common" Version="9.0.10" /><PackageReference Include="System.Speech" Version="9.0.0" /></ItemGroup>
+  <ItemGroup><PackageReference Include="Avalonia" Version="12.1.2" /><PackageReference Include="Avalonia.Desktop" Version="12.1.2" /><PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.2" /></ItemGroup>
   <ItemGroup Condition="'$(LocalMarkdig)' == ''"><PackageReference Include="Markdig.Signed" Version="0.44.0" /></ItemGroup>
   <ItemGroup Condition="'$(LocalMarkdig)' != ''"><Reference Include="Markdig.Signed"><HintPath>$(LocalMarkdig)</HintPath><Private>true</Private></Reference></ItemGroup>
+  <ItemGroup>
+    <Reference Include="Microsoft.CodeAnalysis"><HintPath>$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="Microsoft.CodeAnalysis.CSharp"><HintPath>$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll</HintPath><Private>true</Private></Reference>
+  </ItemGroup>
+  <ItemGroup Condition="'$(UseLocalDeskNative)' != 'False' and Exists('native/LocalDeskText.dll')">
+    <Content Include="native/LocalDeskText.dll" Link="LocalDeskText.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="9.0.10" />
+    <PackageReference Include="QRCoder" Version="1.8.0" />
+    <PackageReference Include="Lib.Net.Http.WebPush" Version="3.3.1" />
+    <EmbeddedResource Include="Phone/*" LogicalName="Phone.%(Filename)%(Extension)" />
+  </ItemGroup>
+  <ItemGroup><EmbeddedResource Include="EffortWeights.json" LogicalName="LocalDesk.EffortWeights.json" /></ItemGroup>
+  <!-- Only the compiler reads these assemblies. They do not add a test runner or build targets. -->
+  <ItemGroup>
+    <PackageReference Include="xunit.assert" Version="[2.9.3]" GeneratePathProperty="true" PrivateAssets="all" ExcludeAssets="all" />
+    <PackageReference Include="xunit.extensibility.core" Version="[2.9.3]" GeneratePathProperty="true" PrivateAssets="all" ExcludeAssets="all" />
+    <PackageReference Include="xunit.abstractions" Version="[2.0.3]" GeneratePathProperty="true" PrivateAssets="all" ExcludeAssets="all" />
+    <Content Include="$(Pkgxunit_assert)/lib/net6.0/xunit.assert.dll" Link="Assets/TestReferences/xunit.assert.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(Pkgxunit_extensibility_core)/lib/netstandard1.1/xunit.core.dll" Link="Assets/TestReferences/xunit.core.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(Pkgxunit_abstractions)/lib/netstandard2.0/xunit.abstractions.dll" Link="Assets/TestReferences/xunit.abstractions.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

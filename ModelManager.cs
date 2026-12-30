@@ -23,15 +23,15 @@ public sealed partial class MainWindow
       using var response = await ollama.Http.GetAsync(ollama.ModelListPath, timeout.Token);
       response.EnsureSuccessStatusCode();
       var data = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
-      installedModels = (data?[ollama.Compatible ? "data" : "models"]?.AsArray() ?? []).Select(item => item?[ollama.Compatible ? "id" : "name"]?.ToString() ?? "")
+      installedModels = (data?[ollama.Compatible ? "data" : "models"]?.AsArray() ?? []).Where(item=>ollama.Compatible||ollama.Http.BaseAddress?.IsLoopback!=true||LocalEffort.LocalCandidate(item)).Select(item => item?[ollama.Compatible ? "id" : "name"]?.ToString() ?? "")
           .Where(tag => tag.Length > 0 && !tag.StartsWith("localdesk-", StringComparison.OrdinalIgnoreCase))
           .Select(LocalModel.FromTag).ToList();
       ollamaReady = true;
       connection.Text = installedModels.Count == 0 ? "●  No models available" : "●  " + ollama.Http.BaseAddress!.Authority;
-      if (current.Messages.Count == 0 && preferences.DefaultModel == null && Projects.Find(current.Project)?.Model == null
+      if (current.WriterModel==null && current.Messages.Count == 0 && preferences.DefaultModel == null && Projects.Find(current.Project)?.Model == null
           && installedModels.Count > 0 && installedModels.All(item => item.Id != current.Model))
       {
-          current.Model = installedModels[0].Id;
+          current.Model = installedModels.FirstOrDefault(m=>m.Id==LocalModel.Fast.Id)?.Id??installedModels[0].Id;
           ApplyProfile(current.Model);
           Save();
       }
@@ -47,11 +47,9 @@ public sealed partial class MainWindow
   {
       availableModels = installedModels.ToList();
       if (availableModels.All(item => item.Id != current.Model)) availableModels.Add(LocalModel.FromTag(current.Model));
-      model.ItemsSource = availableModels.ToList();
-      model.SelectedItem = availableModels.First(item => item.Id == current.Model);
-      ToolTip.SetTip(model, SelectedModel.Note);
+      SyncMainModelPicker();
       changing = previous;
-      UpdateSetupStatus();
+      UpdateSetupStatus();RefreshInferenceOverview();
   }
  }
 
@@ -157,7 +155,7 @@ public static class ModelDownloads
  public static async Task Pull(OllamaClient client,string tag,Action<string,double> progress,CancellationToken ct)
  {
   using var r=await client.Post("/api/pull",new{model=tag,stream=true},ct);await OllamaClient.Check(r,ct);using var reader=new StreamReader(await r.Content.ReadAsStreamAsync(ct));bool done=false;
-  while(await reader.ReadLineAsync(ct) is {} line){if(string.IsNullOrWhiteSpace(line))continue;var data=JsonNode.Parse(line)!;if(data["error"]!=null)throw new Exception(data["error"]!.ToString());var total=data["total"]?.GetValue<double>()??0;var count=data["completed"]?.GetValue<double>()??0;var label=data["status"]?.ToString()??"Downloading…";done|=label=="success";progress(label+(total>0?$" · {count/1073741824:F2} / {total/1073741824:F2} GB":""),total>0?100*count/total:0);}
+  while(await InferenceReliability.ReadLine(reader,ct,false) is {} line){if(string.IsNullOrWhiteSpace(line))continue;var data=JsonNode.Parse(line)!;if(data["error"]!=null)throw new Exception(data["error"]!.ToString());var total=data["total"]?.GetValue<double>()??0;var count=data["completed"]?.GetValue<double>()??0;var label=data["status"]?.ToString()??"Downloading…";done|=label=="success";progress(label+(total>0?$" · {count/1073741824:F2} / {total/1073741824:F2} GB":""),total>0?100*count/total:0);}
   if(!done)throw new Exception("Download ended before Ollama confirmed success. Try again to resume.");
  }
 }

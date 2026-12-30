@@ -8,23 +8,26 @@ namespace LocalDesk;
 
 public sealed partial class MainWindow
 {
-    static string CheckOutcome(ChatMessage message)
-    {
-        var states = new List<string>();
-        if (message.BuildCheck is { } build) states.Add(build.ExitCode == 0 ? "Build passed" : $"Build failed (exit {build.ExitCode})");
-        if (message.Focused is { } focused) states.Add(focused.Passed ? "Focused check passed" : "Focused check failed");
-        return states.Count == 0 ? "No independent build or focused check recorded" : string.Join(" · ", states);
-    }
-
-    async Task ReviewResults(ChatMessage message)
+    async Task ReviewResults(ChatMessage message,bool preferDock=false)
     {
         if (busy) return;
+        if(preferDock&&ShowPremiumDock("Review results",BuildResultReview(message,this),"Run status and verification"))return;
         var dialog = UtilityWindow("Review results", 890, 680);
+        dialog.Content = new ScrollViewer { Content = BuildResultReview(message,dialog) };
+        await dialog.ShowDialog(this);
+    }
+
+    StackPanel BuildResultReview(ChatMessage message,Window owner)
+    {
         var panel = new StackPanel { Margin = new Thickness(23), Spacing = 12 };
-        panel.Children.Add(new TextBlock { Text = message.Successful ? "Run completed" : "Run needs attention", FontWeight = FontWeight.SemiBold, FontSize = 23,
-            Foreground = Brush(message.Successful ? "#A8E6BC" : "#E8C585") });
+        var presentation=PremiumResultPresentation.Create(message);
+        var state=presentation?.Status??(message.Successful?"Completed":"Needs attention");
+        panel.Children.Add(new TextBlock { Text = state, FontWeight = FontWeight.SemiBold, FontSize = 23,
+            Foreground = Brush(state=="Needs attention"?"#E8C585":"#A8E6BC") });
         if (message.ProjectUsed is { } workspace) panel.Children.Add(EvidenceText(workspace));
-        if (!string.IsNullOrWhiteSpace(message.Summary)) panel.Children.Add(RenderMarkdown(message.Summary, 14));
+        var summary = message.ProjectUsed == null ? message.Summary : RunReport.Create(message);
+        if (!string.IsNullOrWhiteSpace(summary)) panel.Children.Add(RenderMarkdown(summary, 14));
+        AddRunHandoffActions(panel,message,owner);
         if (message.ProjectUsed != null)
         {
             panel.Children.Add(new TextBlock { Text = "Independent checks", FontSize = 18, FontWeight = FontWeight.SemiBold });
@@ -33,12 +36,12 @@ public sealed partial class MainWindow
                 panel.Children.Add(EvidenceText("Requested acceptance criteria"));
                 panel.Children.Add(ChatText(message.AcceptanceCriteria,13));
             }
-            panel.Children.Add(EvidenceText(CheckOutcome(message)));
-            if (message.BuildCheck is { } build && File.Exists(build.LogPath)) panel.Children.Add(EvidenceLink("View build log", build.LogPath, dialog));
+            panel.Children.Add(EvidenceText(RunReport.Checks(message)));
+            if (message.BuildCheck is { } build && File.Exists(build.LogPath)) panel.Children.Add(EvidenceLink("View build log", build.LogPath, owner));
             if (message.Focused is { } focused)
             {
                 panel.Children.Add(EvidenceText(focused.Summary));
-                if (focused.LogPath is { } log && File.Exists(log)) panel.Children.Add(EvidenceLink("View focused check log", log, dialog));
+                if (focused.LogPath is { } log && File.Exists(log)) panel.Children.Add(EvidenceLink("View focused check log", log, owner));
             }
             if (message.PauseReason is { } paused) panel.Children.Add(EvidenceText(paused));
             if (message.EvidenceNote is { } scope) panel.Children.Add(EvidenceText(scope));
@@ -52,14 +55,15 @@ public sealed partial class MainWindow
                 string DescribeChange() => (file.Undone ? "Undone · " : "") + file.Change + " · " + name;
                 var label = EvidenceText(DescribeChange());
                 row.Children.Add(label);
+                if(file.ArchiveMatch!=null)row.Children.Add(EvidenceText("Matches original archive entry: "+file.ArchiveMatch+" (not proof of implementation)."));
                 var actions = new WrapPanel { Orientation = Orientation.Horizontal };
                 if (file.BeforeSnapshot != null || file.AfterSnapshot != null)
-                    actions.Children.Add(Button("Open diff", async (_, _) => { await ReviewChange(file, dialog); label.Text = DescribeChange(); }));
+                    actions.Children.Add(Button("Open diff", async (_, _) => { await ReviewChange(file, owner); label.Text = DescribeChange(); }));
                 else if (file.Diff != null)
                     row.Children.Add(new Expander { Header = "Diff preview", Content = ChatText(file.Diff, 12) });
                 if (File.Exists(file.Path))
                 {
-                    actions.Children.Add(EvidenceLink("Preview file", file.Path, dialog));
+                    actions.Children.Add(EvidenceLink("Preview file", file.Path, owner));
                     if (AttachedFiles.HasTextExtension(file.Path)) actions.Children.Add(Button("Open in editor", (_, _) => OpenSourceEditor(file.Path)));
                 }
                 foreach (var button in actions.Children) button.Margin = new Thickness(0, 0, 7, 0);
@@ -73,10 +77,9 @@ public sealed partial class MainWindow
         if (outputs.Count > 0)
         {
             panel.Children.Add(new TextBlock { Text = "Outputs and referenced files", FontSize = 18, FontWeight = FontWeight.SemiBold });
-            foreach (var path in outputs) panel.Children.Add(EvidenceLink(Path.GetFileName(path), path, dialog));
+            foreach (var path in outputs) panel.Children.Add(EvidenceLink(Path.GetFileName(path), path, owner));
         }
-        dialog.Content = new ScrollViewer { Content = panel };
-        await dialog.ShowDialog(this);
+        return panel;
     }
 
     void OpenSourceEditor(string path)

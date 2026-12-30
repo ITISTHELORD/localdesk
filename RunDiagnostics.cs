@@ -20,6 +20,9 @@ public sealed class RunDiagnostics
     public double Total { get; set; }
     public int ModelCalls { get; set; }
     public int CompletedTools { get; set; }
+    public double Compaction { get; set; }
+    public int Compactions { get; set; }
+    public int LogCompactions { get; set; }
     public bool ModelTimingEstimated { get; set; }
     public int DuplicateReadResults { get; set; }
     public int EstimatedInputTokensRemoved { get; set; }
@@ -44,7 +47,18 @@ sealed class RunCollector(double load)
         lock (report) { report.Tools += seconds; report.CompletedTools++; }
     }
 
+    public void ModelLoad(double seconds) { lock(report) report.Load += seconds; }
     public void Approval(double seconds) { lock (report) report.Approval += seconds; }
+
+    public void Compact(double seconds, bool fromLog)
+    {
+        lock (report)
+        {
+            report.Compaction += seconds;
+            report.Compactions++;
+            if (fromLog) report.LogCompactions++;
+        }
+    }
 
     public void ReduceToolResults(int results, int tokens)
     {
@@ -83,6 +97,7 @@ public sealed partial class MainWindow
         {
             ("Model load in this run", metrics.Load),
             ("File preparation and focused search", metrics.Prepare),
+            ($"Context compaction · {metrics.LogCompactions} from log / {metrics.Compactions} total", metrics.Compaction),
             (metrics.ModelTimingEstimated ? "Context and first output (estimated)" : "Context processing", metrics.Prompt),
             (metrics.ModelTimingEstimated ? "Generation (estimated)" : "Generation", metrics.Generation),
             ("Tool calls that reported completion", metrics.Tools),

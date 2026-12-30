@@ -13,6 +13,10 @@ public sealed class RunCheckpoint
     public string Project { get; set; } = "";
     public string? BuildTarget { get; set; }
     public bool AgentDone { get; set; }
+    public bool NativeProject {get;set;}
+    public bool BaselineReady {get;set;}
+    public bool WriteStarted {get;set;}
+    public bool HadReferences {get;set;}
     public BuildResult? Build { get; set; }
     public FocusedCheck? FocusedCheck { get; set; }
     public FocusedResult? Focused { get; set; }
@@ -20,6 +24,9 @@ public sealed class RunCheckpoint
     public string? RepairFeedback { get; set; }
     public string? HandoffText { get; set; }
     public string? LastTool { get; set; }
+    public string? LastCompletedTool { get; set; }
+    public List<ProjectPlanItem> Plan { get; set; } = [];
+    public DateTime? SavedAtUtc { get; set; }
     public string AcceptanceCriteria { get; set; } = "";
     public bool ReviewAcknowledged { get; set; }
     public bool ReviewBeforeChanges { get; set; }
@@ -35,6 +42,7 @@ internal static class RunJournal
     public static void Save(string root,string chat,RunCheckpoint state)
     {
         Directory.CreateDirectory(Folder(root));
+        state.SavedAtUtc=DateTime.UtcNow;
         var target=PathFor(root,chat);
         File.WriteAllText(target+".tmp",JsonSerializer.Serialize(state));
         File.Move(target+".tmp",target,true);
@@ -48,6 +56,16 @@ internal static class RunJournal
             return File.Exists(path)?JsonSerializer.Deserialize<RunCheckpoint>(File.ReadAllText(path)):null;
         }
         catch(Exception e) when(e is IOException or UnauthorizedAccessException or JsonException){return null;}
+    }
+
+    // Retain the old record and its baseline for review. Only the matching
+    // incomplete local run can be superseded, after the new request passed preflight.
+    internal static void Supersede(string root,Conversation chat,RunCheckpoint prior){
+        var state=Load(root,chat.Id);
+        if(!ProjectRecovery.Pending(chat,state)||state!.Reply!=prior.Reply||state.SavedAtUtc!=prior.SavedAtUtc||
+            !Guid.TryParseExact(state.Reply,"N",out _))throw new IOException("The saved request changed. Nothing was sent.");
+        var file=PathFor(root,chat.Id);
+        File.Move(file,file+"."+state.Reply+".previous");
     }
 
     public static void Complete(string root,string chat,RunCheckpoint state)
@@ -76,7 +94,7 @@ public sealed partial class MainWindow
         recoveryPanel.Children.Add(recoveryButton);
         recoveryStatus.VerticalAlignment=VerticalAlignment.Center;
         recoveryPanel.Children.Add(recoveryStatus);
-        recoveryPanel.Children.Add(Button("Edit next step…",async(_,_)=>await EditSavedSteering()));
+        recoveryPanel.Children.Add(Button("Add details…",async(_,_)=>await EditSavedSteering()));
         recoveryPanel.Children.Add(Button("Dismiss",(_,_) =>
         {
             if(busy || RunJournal.Load(store.Root,current.Id) is not { } pending)return;
@@ -95,10 +113,27 @@ public sealed partial class MainWindow
     {
         var checkpoint=RunJournal.Load(store.Root,current.Id);
         recoveryPanel.IsVisible=checkpoint!=null&&!busy;
+        bool local=ProjectRecovery.Pending(current,checkpoint);
+        recoveryButton.Content=local?(current.AutonomousCopy?"Retry in copy":"Retry request"):"Resume saved request";
+        if(local){
+            var last=current.Messages[^1];
+            var stop=ProjectRecovery.Block(current,current.Messages[^2],last,checkpoint);
+            recoveryStatus.Text=stop??"No edit confirmed. Retry or send a new message.";
+            recoveryStatus.MaxWidth=320;
+            recoveryButton.IsEnabled=stop==null;
+            ToolTip.SetTip(recoveryButton,stop??"Check current files and try the request with the selected model. Previous tool calls are never replayed.");
+            ToolTip.SetTip(recoveryStatus,last.PauseReason);
+            return;
+        }
+        recoveryButton.IsEnabled=true;recoveryStatus.MaxWidth=double.PositiveInfinity;
+        ToolTip.SetTip(recoveryButton,null);
         if(checkpoint!=null)
-            recoveryStatus.Text=checkpoint.AgentDone
+        {
+            recoveryStatus.Text=(checkpoint.AgentDone
                 ? (checkpoint.BuildTarget!=null&&checkpoint.Build==null || checkpoint.FocusedCheck!=null&&checkpoint.Focused==null?"Checks pending":"File verification pending")
-                : "Project run interrupted";
+                : "Project run interrupted") + (checkpoint.SavedAtUtc is { } saved ? " · saved " + saved.ToLocalTime().ToString("g") : "");
+            ToolTip.SetTip(recoveryStatus, checkpoint.LastTool ?? "No tool result recorded yet.");
+        }
     }
 
     void SaveToolCheckpoint(string outcome)
@@ -109,6 +144,8 @@ public sealed partial class MainWindow
         {
             if(!ReferenceEquals(activeCheckpoint,checkpoint))return;
             checkpoint.LastTool=outcome.Length>450?outcome[..450]+"…":outcome;
+            if (outcome.StartsWith("completed", StringComparison.OrdinalIgnoreCase))
+                checkpoint.LastCompletedTool = checkpoint.LastTool;
             try{RunJournal.Save(store.Root,current.Id,checkpoint);}
             catch(Exception error) when(error is IOException or UnauthorizedAccessException)
             { status.Text="Could not save recovery progress: "+error.Message; }
@@ -126,6 +163,10 @@ public sealed partial class MainWindow
         var request=current.Messages.FirstOrDefault(m=>m.Marker==state.Request&&m.Role=="user");
         var reply=current.Messages.FirstOrDefault(m=>m.Marker==state.Reply&&m.Role=="assistant");
         if(request==null||reply==null){status.Text="The saved request is no longer in this chat.";return;}
+        if(!state.AgentDone&&ProjectRecovery.IsNative(reply,state)&&(current.QwenProject||current.PreferBasalt)){
+            await Send(request,reply,state);
+            return;
+        }
         var baseline=RunJournal.Baseline(store.Root,current.Id,state.Reply);
         var chat=current;
         using var recover=new CancellationTokenSource();
@@ -164,7 +205,9 @@ public sealed partial class MainWindow
                 reply.Successful=!unverified && !ChecksFailed(state) && reply.EvidenceNote == null;
                 reply.PauseReason=null;
                 reply.CompletedAt=DateTime.Now;
-                if(reply.Text.Length>0){reply.Summary=reply.Text.Trim();reply.SummaryOffset=0;}
+                reply.SummaryFromRun=true;
+                reply.Summary=RunReport.Create(reply);
+                reply.SummaryOffset=reply.Text.Length;
                 Save();
                 RunJournal.Complete(store.Root,chat.Id,state);
                 Show(chat);
@@ -190,11 +233,13 @@ public sealed partial class MainWindow
 
     async Task<BuildResult> RunBuildCheck(ChatMessage reply,string target,CancellationToken ct,int attempt=0)
     {
+        var spec=ProjectEvidence.BuildSpec(target);
         var proposal=new ToolProposal("build check",JsonSerializer.Serialize(new{working_folder=current.Project,
-            executable="dotnet",arguments=new[]{"build",target,"-c","Release","--nologo"}}));
+            executable=spec.Command,arguments=spec.Args}));
         if(!await TimedReview(proposal,ct,true))throw new AgentClient.LoopException("Configured build check declined.");
-        status.Text="Running the configured .NET build check…";
-        AddActivity("check","dotnet build "+target+" -c Release");
+        if(!IsBuildProject(target))throw new IOException("Build target changed during approval.");
+        status.Text=ProjectEvidence.IsCargo(target)?"Checking Rust sources offline…":"Running the configured .NET build check…";
+        AddActivity("check",Path.GetFileName(spec.Command)+" "+string.Join(" ",spec.Args));
         var log=Path.Combine(store.Root,"build-checks",current.Id,reply.Marker+(attempt==0?"":$"-repair-{attempt}")+".log");
         var result=await ProjectEvidence.Build(target,current.Project,log,ct);
         try{RememberBuild(result);}

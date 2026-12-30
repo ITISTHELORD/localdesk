@@ -36,6 +36,7 @@ public sealed partial class MainWindow
                     Grid.SetColumn(export, 1);
                     row.Children.Add(open);
                     row.Children.Add(export);
+                    row.ContextMenu=ChatHistoryMenu(chat,dialog,Refresh);
                     results.Children.Add(row);
                 }
             }

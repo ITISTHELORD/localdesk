@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
@@ -19,18 +20,19 @@ public sealed partial class MainWindow
     {
         if (current.Messages.Count != 0) return;
         messages.Children.Clear();
-        var welcome = new StackPanel { Spacing = 14, Margin = new Thickness(8, 62, 0, 30) };
+        var welcome = new StackPanel { Spacing = 14, Margin = new Thickness(8, 88, 0, 30), HorizontalAlignment=HorizontalAlignment.Center };
         welcome.Children.Add(new TextBlock
         {
-            Text = "What would you like to work on?", FontSize = 34,
+            Text = "What would you like to work on?", FontSize = 30,
             FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap
         });
         if (setupStatus.Parent is Panel previous) previous.Children.Remove(setupStatus);
         welcome.Children.Add(setupStatus);
-        var actions = new WrapPanel { Orientation = Orientation.Horizontal };
-        actions.Children.Add(Button("Open a project…", async (_, _) => await OpenProjectFolder()));
-        actions.Children.Add(Button("Model setup…", async (_, _) => await ShowModelSetup()));
-        actions.Children.Add(Button("Try a sample project", (_, _) => OpenSample()));
+        setupStatus.FontSize=16;setupStatus.Foreground=Brush("#B8D6CF");
+        var actions = new WrapPanel{ItemSpacing=6,HorizontalAlignment=HorizontalAlignment.Center};
+        setupStatus.HorizontalAlignment=HorizontalAlignment.Center;
+        actions.Children.Add(Button("Open a folder", async (_, _) => await OpenProjectFolder(),"#284345"));
+        actions.Children.Add(Button("Add files", async (_, _) => await Attach()));
         welcome.Children.Add(actions);
         messages.Children.Add(welcome);
         UpdateSetupStatus();
@@ -38,6 +40,10 @@ public sealed partial class MainWindow
 
     void UpdateSetupStatus()
     {
+        if(QwenProjectDraft&&current.GlimmerProject&&current.OraProject){
+            setupStatus.Text="Ask a question or add files. Choose a project folder for "+(current.UsePi24?"Pi tools.":"file edits.");
+            return;
+        }
         if (ollama.Compatible)
         {
             setupStatus.Text = ollamaReady ? $"Text chat uses {ollama.Http.BaseAddress!.Authority}." : "Open Model connections to check the server.";
@@ -85,7 +91,9 @@ public sealed partial class MainWindow
             status.Text = "Choose a specific project folder inside this location.";
             return;
         }
-        OpenSavedProject(Projects.Remember(folder));
+        var entry=Projects.Remember(folder);
+        OpenSavedProject(entry);
+        if(string.IsNullOrEmpty(entry.Model)&&Qwen4BasaltPreset.Available()&&!ollama.Compatible&&nativeServer==null)SelectQwenProject();
     }
 
     static string FolderText(string? text) => Environment.ExpandEnvironmentVariables((text ?? "").Trim().Trim('"'));

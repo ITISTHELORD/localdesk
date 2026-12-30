@@ -24,6 +24,9 @@ public sealed class ToolReviewGate(Func<ToolProposal, CancellationToken, Task<bo
     public bool WebLimitReached => WebBatches >= MaxWebBatches;
     public int WebBatches { get; private set; }
     public bool WebLimitBlocked { get; private set; }
+    readonly AgentStall readProgress = new();
+    internal Action<string>? ReadLoopDetected { get; set; }
+    internal string? RepeatedRead { get; private set; }
     internal Action<string>? ToolAllowed { get; set; }
 
     internal void ClearSubmittedSummary() => SubmittedSummary = null;
@@ -53,6 +56,12 @@ public sealed class ToolReviewGate(Func<ToolProposal, CancellationToken, Task<bo
             catch (JsonException)
             {
                 Blocked = "The model supplied incomplete tool arguments.";
+                return false;
+            }
+            if (readProgress.Observe(action.Name, args) is { } repeated)
+            {
+                Blocked = RepeatedRead = repeated;
+                ReadLoopDetected?.Invoke(repeated);
                 return false;
             }
             if (answerOnly)
@@ -185,14 +194,14 @@ public sealed partial class MainWindow
             var args = JsonNode.Parse(action.Arguments) as JsonObject;
             if (!await ReviewInvestigation(action, ct)) return false;
             if (ct.IsCancellationRequested) return false;
-            if (trustedToolChats.Contains(current.Id))
+            if (!current.FromPhone && trustedToolChats.Contains(current.Id))
             {
                 AddActivity("review", "Allowed by this chat · " + action.Name);
                 return true;
             }
-            if (args != null && ReviewProjectPreset(action.Name,args,configuredCheck)) return true;
+            if (!current.FromPhone && args != null && ReviewProjectPreset(action.Name,args,configuredCheck)) return true;
             var canRemember = current.BranchFolder == null && ToolReviewGate.IsSearchRequest(action.Name, args);
-            if (canRemember && current.AllowWebSearch)
+            if (!current.FromPhone && canRemember && current.AllowWebSearch)
             {
                 AddActivity("review", "Allowed by this chat · web search");
                 return true;
@@ -221,14 +230,13 @@ public sealed partial class MainWindow
             var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 15, 0, 0) };
             actions.Children.Add(Button("Decline", (_, _) => dialog.Close(ToolApproval.Decline)));
             actions.Children.Add(Button("Approve once", (_, _) => dialog.Close(ToolApproval.Once)));
-            if (canRemember) actions.Children.Add(Button("Allow searches in this chat", (_, _) => dialog.Close(ToolApproval.ChatSearch)));
-            actions.Children.Add(Button("Approve all in this chat", (_, _) => dialog.Close(ToolApproval.AllInChat)));
+            if (canRemember&&!current.FromPhone) actions.Children.Add(Button("Allow searches in this chat", (_, _) => dialog.Close(ToolApproval.ChatSearch)));
+            if(!current.FromPhone)actions.Children.Add(Button("Approve all in this chat", (_, _) => dialog.Close(ToolApproval.AllInChat)));
             Grid.SetRow(actions, 2);
             layout.Children.Add(actions);
             dialog.Content = layout;
-            using var registration = ct.Register(() => Dispatcher.UIThread.Post(() => dialog.Close(ToolApproval.Decline)));
             if (ct.IsCancellationRequested) return false;
-            var choice = await ShowRunApproval<ToolApproval>(dialog);
+            var choice = await ReviewToolAtComposer(dialog,action,ct);
             if (ct.IsCancellationRequested) return false;
             if (choice == ToolApproval.ChatSearch)
             {

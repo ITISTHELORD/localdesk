@@ -47,7 +47,7 @@ public sealed partial class MainWindow
                 else status.Text = "Dictation stopped. Review the text before sending.";
             });
             engine.RecognizeAsync(RecognizeMode.Multiple);
-            dictateButton.Content = "Stop dictation";
+            dictateButton.Content = "Stop dictation";endSpeech.IsVisible=true;
             status.Text = "Listening with the installed Windows recognizer.";
         }
         catch (Exception error)
@@ -64,7 +64,7 @@ public sealed partial class MainWindow
         if (OperatingSystem.IsWindows()) engine?.Dispose();
         if (dictateButton != null)
         {
-            dictateButton.Content = "Dictate";
+            dictateButton.Content = "Dictate";endSpeech.IsVisible=false;
             dictateButton.IsEnabled = true;
         }
     }
@@ -73,6 +73,7 @@ public sealed partial class MainWindow
     {
         if (!OperatingSystem.IsWindows()) return;
         if (string.IsNullOrWhiteSpace(text)) return;
+        if(preferences.UsePiperVoice){_ = SpeakWithPiper(text);return;}
         try
         {
             speaker ??= new SpeechSynthesizer();
@@ -86,11 +87,13 @@ public sealed partial class MainWindow
 
     void StopReading()
     {
+        StopPiper();
         if (OperatingSystem.IsWindows()) speaker?.SpeakAsyncCancelAll();
     }
 
     void DisposeSpeaker()
     {
+        StopPiper();
         if (OperatingSystem.IsWindows()) speaker?.Dispose();
     }
 }

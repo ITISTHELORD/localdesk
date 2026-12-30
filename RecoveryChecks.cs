@@ -7,6 +7,7 @@ static class RecoveryChecks
 {
     public static async Task Run(CancellationToken ct)
     {
+        await AgentStallChecks.Run();
         var cases=new[]{
             "{\"messages\":[{\"role\":\"system\",\"content\":\"Summarize\"}]}",
             "{\"messages\":[{\"role\":\"system\",\"content\":\"A\"},{\"role\":\"system\",\"content\":\"B\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"1\"}]},{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"result\"}]}",

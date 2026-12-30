@@ -10,7 +10,7 @@ namespace LocalDesk;
 internal enum MiniRunState { Idle, Working, Waiting, Finished, Incomplete }
 
 internal sealed record MiniRunView(MiniRunState State,string Phase,string Chat,string Model,
-    TimeSpan? Elapsed,string Speed,int Used,int Context,int Queued,bool QueuePaused,bool HasResult);
+    TimeSpan? Elapsed,string Speed,int Used,int Context,int Queued,bool QueuePaused,bool HasResult, string? Detail = null);
 
 internal sealed class RunMiniWindow : Window
 {
@@ -22,6 +22,7 @@ internal sealed class RunMiniWindow : Window
     readonly TextBlock model = new(){TextTrimming=TextTrimming.CharacterEllipsis,FontSize=12};
     readonly TextBlock metrics = new(){FontSize=12};
     readonly TextBlock context = new(){FontSize=12};
+    readonly TextBlock detail = new(){FontSize=12,TextWrapping=TextWrapping.Wrap,MaxLines=3};
     readonly ProgressBar meter = new(){Height=4,Maximum=100,Background=SolidColorBrush.Parse("#293744")};
     readonly Button jump = new(){Content="Open LocalDesk"};
     readonly Button previous = new(){Content="Last result"};
@@ -45,10 +46,11 @@ internal sealed class RunMiniWindow : Window
         panel.Children.Add(head);
         panel.Children.Add(chat);
         var muted=SolidColorBrush.Parse("#B2C8CD");
-        model.Foreground=metrics.Foreground=context.Foreground=muted;
+        model.Foreground=metrics.Foreground=context.Foreground=detail.Foreground=muted;
         panel.Children.Add(model);
         panel.Children.Add(metrics);
         panel.Children.Add(context);
+        panel.Children.Add(detail);
         panel.Children.Add(meter);
         var buttons=new StackPanel {Orientation=Orientation.Horizontal,Spacing=8,Margin=new Thickness(0,2,0,0)};
         jump.Click+=(_,_)=>goToRun(false);
@@ -76,6 +78,7 @@ internal sealed class RunMiniWindow : Window
         var elapsed=view.Elapsed is { } time?(time.TotalHours>=1?$"{(int)time.TotalHours}:{time.Minutes:00}:{time.Seconds:00}":$"{time.Minutes}:{time.Seconds:00}"):"—";
         metrics.Text=$"{elapsed} elapsed  ·  {view.Speed}  ·  {view.Queued} queued"+(view.QueuePaused?" (paused)":"");
         context.Text=view.Context>0?$"{view.Used:N0} / {view.Context:N0} context tokens":"Context awaiting first request";
+        detail.Text=view.Detail ?? ""; detail.IsVisible=!string.IsNullOrWhiteSpace(view.Detail);
         meter.Foreground=accent;
         meter.IsVisible=view.Context>0;
         meter.Value=view.Context>0?100.0*Math.Clamp(view.Used,0,view.Context)/view.Context:0;
@@ -97,6 +100,7 @@ public sealed partial class MainWindow
 
     void StartMiniClock()
     {
+        openTools.Clear();lastToolName=completedTool=null;toolAt=completedAt=0;lastRunProgress=Environment.TickCount64;
         miniRunStarted=Stopwatch.GetTimestamp();
         miniPhase="Starting";
         miniSpeed=null;
@@ -121,8 +125,16 @@ public sealed partial class MainWindow
             result?.Reply.Diagnostics is { } details?TimeSpan.FromSeconds(details.Total):(TimeSpan?)null;
         var rate=(live?miniSpeed:result?.Speed) is {TokensPerSecond:>0} speedValue
             ?$"{(speedValue.Estimated?"≈":"")}{speedValue.TokensPerSecond:F1} tok/s":"— tok/s";
-        return new(state,phase,displayed.Title,LocalModel.FromTag(displayed.Model).Name,elapsed,rate,
-            displayed.LastContextUsed,displayed.ContextTokens,session.Pending.Count,session.Pending.Count>0&&!queueEnabled,result!=null);
+        string? detail = null;
+        if (live && requestStreaming)
+        {
+            var age = TimeSpan.FromMilliseconds(Math.Max(0, Environment.TickCount64-lastRunProgress));
+            detail = approvalWindow != null ? "Waiting for your approval." : $"Last progress: {(int)age.TotalMinutes}:{age.Seconds:00} ago" + (age.TotalMinutes >= 3 ? " · no recent activity" : "");
+            if (activeCheckpoint?.LastTool is { Length: > 0 } tool) detail += "\nLast recorded tool: " + RunReport.Excerpt(tool, 135);
+        }
+        var label=!live&&result is {} finished&&ReferenceEquals(displayed,finished.Chat)&&DesktopWorkflow.ReplyName(finished.Reply) is {Length:>0} ran?ran:ShownModel(displayed);
+        return new(state,phase,displayed.Title,label,elapsed,rate,
+            displayed.LastContextUsed,displayed.ContextTokens,session.Pending.Count,session.Pending.Count>0&&!queueEnabled,result!=null,detail);
     }
 
     void ShowMiniWindow()

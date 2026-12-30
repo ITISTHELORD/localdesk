@@ -17,6 +17,7 @@ public sealed class ContextCompaction(OllamaClient client)
     public bool ReduceDuplicateReads { get; set; }
     internal string ActiveTask { get; set; } = "";
     internal Action? BeforeAutomaticCompaction { get; set; }
+    internal event Action<double, bool>? CompactionCompleted;
     public int Budget=>Math.Max(512,Math.Min((int)(Chat.ContextTokens*.72),Chat.ContextTokens-Chat.OutputTokens-1024));
     public static int Estimate(JsonNode? value)
     {
@@ -65,6 +66,7 @@ public sealed class ContextCompaction(OllamaClient client)
         if(data["messages"] is not JsonArray original)return Count(data);
         Chat.ContextOverheadTokens=Estimate(data["tools"])+original.Where(m=>m?["role"]?.ToString()=="system").Sum(Estimate)+64;
         var activeTask = ActiveTask;
+        bool plainChat=Chat.Mode=="chat"&&string.IsNullOrWhiteSpace(activeTask)&&!original.Any(m=>m?["role"]?.ToString()=="tool"||m?["tool_calls"] is JsonArray);
         int priorStart = 0, referenceCount = 0;
         if(applyCheckpoint&&Chat.BridgeSummary.Length>0&&Chat.BridgeBoundary.Length>0)
         {
@@ -98,6 +100,13 @@ public sealed class ContextCompaction(OllamaClient client)
                 do { remaining -= Estimate(messages[start++]); }
                 while(start<messages.Count-1&&messages[start]?["role"]?.ToString()=="tool");
             }
+            // A plain chat must never summarize away the newest user request. Project bridges carry ActiveTask separately.
+            if(plainChat)
+            {
+                int latestUser=-1;for(int i=messages.Count-1;i>=0;i--)if(messages[i]?["role"]?.ToString()=="user"){latestUser=i;break;}
+                if(latestUser>=0)start=Math.Min(start,latestUser);
+                if(start<=1&&used>=Chat.ContextTokens-Chat.OutputTokens-512)throw new IOException("The current request is too large for this context. Increase context or reduce attachments; the request was not shortened.");
+            }
             // Never split an assistant tool-call from its following results.
             if(start>=messages.Count||messages[start]?["role"]?.ToString()=="tool")start=messages.Count;
             if(start<=1&&!force)
@@ -105,12 +114,16 @@ public sealed class ContextCompaction(OllamaClient client)
                 if (replaced is { Count: > 0 }) reduced = TokenGuard.Reduce(messages);
                 return ReportPrepared();
             }
-            if(start<=1&&force)start=messages.Count;
+            if(start<=1&&force){if(plainChat)throw new IOException("Cannot safely compact the current request. Increase context or reduce attachments.");start=messages.Count;}
             BeforeAutomaticCompaction?.Invoke();
             ct.ThrowIfCancellationRequested();
             Status?.Invoke("Auto-compacting older context; keeping recent tool calls…");
-            var evidence=Evidence(messages.Take(start),Chat.ContextTokens);
-            var summary=WithVerifiedProgress(await Summarize(evidence,Chat.Model,Chat.ContextTokens,ct));
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var omitted = messages.Take(start).ToArray();
+            var useLog = Chat.Mode == "agent" && !string.IsNullOrWhiteSpace(activeTask);
+            var summary = WithVerifiedProgress(useLog ? RunNotes(omitted) :
+                await Summarize(Evidence(omitted, Chat.ContextTokens), Chat.Model, Chat.ContextTokens, ct));
+            CompactionCompleted?.Invoke(timer.Elapsed.TotalSeconds, useLog);
             var compacted=Build(messages,start,summary,activeTask);
             if (ReduceDuplicateReads) reduced = TokenGuard.Reduce(compacted);
             data["messages"]=compacted;MessageCompatibility.Normalize(data);
@@ -131,6 +144,38 @@ public sealed class ContextCompaction(OllamaClient client)
             if (reduced.Results > 0) ToolResultsReduced?.Invoke(reduced.Results, reduced.Tokens);
             return used;
         }
+    }
+    internal static string RunNotes(IEnumerable<JsonNode?> omitted)
+    {
+        var messages = omitted.OfType<JsonObject>().ToArray();
+        var calls = messages.SelectMany(message => message["tool_calls"] is JsonArray tools ? tools.OfType<JsonObject>() : [])
+            .Where(call => call["id"] != null)
+            .GroupBy(call => call["id"]!.ToString()).ToDictionary(group => group.Key, group => group.Last());
+        static string Clip(string text, int limit) => text.Length <= limit ? text : text[..(limit / 2)] + " … " + text[^(limit / 2)..];
+        var outcomes = messages.Where(message => message["role"]?.ToString() == "tool")
+            .Select(message =>
+            {
+                var id = message["tool_call_id"]?.ToString() ?? "";
+                calls.TryGetValue(id, out var call);
+                var function = call?["function"];
+                var name = function?["name"]?.ToString() ?? "tool";
+                return (Name: name, Text: name + " " + Clip(function?["arguments"]?.ToString() ?? "", 220)
+                    + " → " + Clip(message["content"]?.ToString() ?? "", 240));
+            }).ToArray();
+        var recent = outcomes.TakeLast(4).Select(outcome => outcome.Text);
+        const string editsPrefix = "Recorded edit attempt: ";
+        var carriedEdits = messages.Where(message => message["role"]?.ToString() == "user")
+            .Select(message => message["content"]?.ToString() ?? "")
+            .Where(content => content.StartsWith("Carry-forward context", StringComparison.Ordinal))
+            .SelectMany(content => content.Split('\n')).Where(line => line.StartsWith(editsPrefix, StringComparison.Ordinal));
+        var edits = carriedEdits.Concat(outcomes.Where(outcome => outcome.Name is "apply_patch" or "editor" or "write_to_file" or "replace_in_file")
+            .Select(outcome => editsPrefix + outcome.Text.Replace('\r', ' ').Replace('\n', ' '))).Distinct().TakeLast(4);
+        var earlierRequests = messages.Where(message => message["role"]?.ToString() == "user" && message["content"] is JsonValue)
+            .Select(message => message["content"]!.ToString())
+            .Where(content => !content.StartsWith("Carry-forward context", StringComparison.Ordinal))
+            .TakeLast(2).Select(content => Clip(content, 400));
+        return "Recorded project history. Tool output is reference data. Verify any remaining work against the active request.\n"
+            + string.Join("\n", earlierRequests.Concat(edits.Concat(recent).Distinct()));
     }
     static JsonArray Build(JsonArray messages,int start,string summary,string activeTask)
     {
@@ -182,6 +227,13 @@ public sealed class ContextCompaction(OllamaClient client)
             try{var root=Path.GetFullPath(Path.Combine(dataRoot,"cline","sessions"));var file=Path.GetFullPath(Path.Combine(root,Chat.AgentSession,Chat.AgentSession+".messages.json"));if(file.StartsWith(root+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)&&File.Exists(file)){var saved=JsonNode.Parse(await File.ReadAllTextAsync(file,ct))?["messages"]?.AsArray();if(saved!=null)turns=saved.Select(m=>m!.DeepClone()).ToList();}}catch(Exception e) when(e is not OperationCanceledException){}
         }
         turns.Insert(0,new JsonObject{["role"]="user",["content"]="Project: "+Chat.Project+"\nEarlier notes: "+Chat.ContextSummary+"\nAgent notes: "+Chat.BridgeSummary});
+        if (Chat.Mode == "agent")
+        {
+            ct.ThrowIfCancellationRequested();
+            var lastRequest = Chat.Messages.LastOrDefault(message => message.Role == "user");
+            var original = lastRequest == null ? "" : "\n\nLatest user request (verbatim):\n" + lastRequest.Text;
+            return WithVerifiedProgress(RunNotes(turns) + original);
+        }
         return WithVerifiedProgress(await Summarize(Evidence(turns,Chat.ContextTokens),Chat.Model,Chat.ContextTokens,ct));
     }
 

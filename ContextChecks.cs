@@ -7,6 +7,9 @@ static class ContextChecks
     public static async Task Run(CancellationToken ct)
     {
         CheckTokenGuard();
+        var oversized=new JsonObject{["messages"]=new JsonArray(new JsonObject{["role"]="system",["content"]="rules"},new JsonObject{["role"]="user",["content"]=new string('z',15000)})};
+        var oversizedModel=new Summarizer();try{await new ContextCompaction(new OllamaClient(oversizedModel)){Chat=new Conversation{ContextTokens=4096,OutputTokens=512}}.Prepare(oversized,ct);throw new Exception("Oversized active user request accepted.");}catch(IOException){}
+        if(oversizedModel.Calls!=0||oversized["messages"]![1]!["content"]!.ToString().Length!=15000)throw new Exception("Oversized user request was altered.");
         await CheckRepeatedCompaction(ct);
         await ExperienceUpgradeChecks.Run(Path.Combine(AppContext.BaseDirectory,"validation"),ct);
         using var handler=new Summarizer();var client=new OllamaClient(handler);var chat=new Conversation{ContextTokens=4096,OutputTokens=512,Messages=[new ChatMessage{Text="visible history"}]};var compact=new ContextCompaction(client){Chat=chat};
@@ -17,6 +20,11 @@ static class ContextChecks
         var ids=new HashSet<string>();foreach(var m in request["messages"]!.AsArray()){if(m?["tool_calls"] is JsonArray calls)foreach(var call in calls)ids.Add(call!["id"]!.ToString());if(m?["role"]?.ToString()=="tool"&&!ids.Contains(m["tool_call_id"]!.ToString()))throw new Exception("Compaction orphaned a tool result.");}
         var next=original.DeepClone().AsObject();next["messages"]!.AsArray().Add(new JsonObject{["role"]="assistant",["content"]="done"});await compact.Prepare(next,ct);if(handler.Calls!=1)throw new Exception("Compacted checkpoint was not reused.");
         await compact.Manual(ct);if(chat.Messages.Count!=1||chat.CompactedMessageCount!=1||!chat.ContextSummary.Contains("GOAL_4729"))throw new Exception("Manual compaction lost visible history or notes.");
+        var project = new Conversation { Mode = "agent", Messages = [new ChatMessage { Text = "Keep PROJECT_TASK verbatim." }] };
+        var modelCalls = handler.Calls;
+        await new ContextCompaction(client) { Chat = project }.Manual(ct);
+        if (handler.Calls != modelCalls || !project.ContextSummary.Contains("Keep PROJECT_TASK verbatim.", StringComparison.Ordinal))
+            throw new Exception("Project compaction did not use built-in notes or preserve the exact request.");
         var image=JsonNode.Parse("{\"type\":\"image_url\",\"image_url\":{\"url\":\""+new string('a',100000)+"\"}}")!;if(ContextCompaction.Estimate(image)>4096)throw new Exception("Image base64 was counted as text tokens.");
         using var failure=new Summarizer{Fail=true};var failedChat=new Conversation{Messages=[new ChatMessage{Text="must remain"}],ContextSummary="existing notes"};try{await new ContextCompaction(new OllamaClient(failure)){Chat=failedChat}.Manual(ct);throw new Exception("Expected a failed summary.");}catch(HttpRequestException){}catch(Exception e) when(e.Message.Contains("synthetic failure")){}
         if(failedChat.Messages.Count!=1||failedChat.ContextSummary!="existing notes")throw new Exception("Failed compaction changed original history.");
@@ -36,19 +44,19 @@ static class ContextChecks
         AddResults(0);
         var first = await Prepare();
         var firstBoundary = chat.BridgeBoundary;
-        if (handler.Calls != 1 || !ContainsTask(first) || !firstBoundary.StartsWith("tool:"))
+        if (handler.Calls != 0 || !ContainsTask(first) || !firstBoundary.StartsWith("tool:"))
             throw new Exception("The first compacted request lost the original task or checkpoint.");
 
         AddResults(6);
         var second = await Prepare();
-        if (handler.Calls != 2 || !ContainsTask(second) || chat.BridgeBoundary == firstBoundary)
+        if (handler.Calls != 0 || !ContainsTask(second) || chat.BridgeBoundary == firstBoundary)
             throw new Exception("A second compaction failed to advance the checkpoint or carry the original task.");
 
         var boundaryId = chat.BridgeBoundary["tool:".Length..];
         history.OfType<JsonObject>().Single(message => message["tool_call_id"]?.ToString() == boundaryId)["content"] =
             "The same tool result with a different excerpt size.";
         var third = await Prepare();
-        if (handler.Calls != 2 || !ContainsTask(third))
+        if (handler.Calls != 0 || !ContainsTask(third))
             throw new Exception("A changed tool excerpt invalidated the checkpoint or lost the original task.");
 
         void AddResults(int offset)

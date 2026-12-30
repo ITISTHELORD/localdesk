@@ -5,23 +5,26 @@ using Avalonia.Media;
 
 namespace LocalDesk;
 
-public sealed record ModelProfile(int Context, int Output, bool Thinking);
+public sealed record ModelProfile(int Context, int Output, bool Thinking)
+{
+    internal static ModelProfile DefaultFor(string modelId, bool projectAgent) =>
+        !projectAgent && string.Equals(modelId, LocalModel.Fast.Id, StringComparison.OrdinalIgnoreCase)
+            ? new(32768, 8192, false)
+            : new(16384, 4096, false);
+}
 
 public sealed partial class MainWindow
 {
-    ModelProfile ProfileFor(string modelId)
-    {
-        var fallback = modelId == LocalModel.Fast.Id ? new ModelProfile(32768, 8192, false)
-            : new ModelProfile(16384, 4096, false);
-        return preferences.Profiles.GetValueOrDefault(modelId, fallback);
-    }
+    ModelProfile ProfileFor(string modelId, bool projectAgent) =>
+        preferences.Profiles.GetValueOrDefault(modelId, ModelProfile.DefaultFor(modelId, projectAgent));
 
     void ApplyProfile(string modelId)
     {
-        var profile = ProfileFor(modelId);
+        var profile = ProfileFor(modelId, current.Mode == "agent");
         current.ContextTokens = profile.Context;
         current.OutputTokens = profile.Output;
         current.Thinking = profile.Thinking;
+        current.Sampling = preferences.SamplingProfiles.GetValueOrDefault(modelId);
         current.LastContextUsed = 0;
         current.LastBreakdown = null;
         current.BridgeSummary = "";
@@ -33,12 +36,34 @@ public sealed partial class MainWindow
 
     async Task SwitchModel(string modelId)
     {
+        if(modelId is QwenProjectSession.Id or GlimmerSession.Id or GlimmerBasalt24.Id or NanoSession.Id){SelectQwenProject(modelId is GlimmerSession.Id or GlimmerBasalt24.Id,modelId==NanoSession.Id,modelId==GlimmerSession.Id);return;}
+        if(modelId!=BasaltPickerId)current.QwenProject=false;
+        if(modelId is Qwen4BasaltPreset.EverydayId or Qwen4BasaltPreset.Id or Qwen4BasaltPreset.PerformanceId or Qwen4BasaltPreset.LongId or Qwen4Preset.Id){
+            if(busy||sendingRequest)return;
+            bool fast=modelId!=Qwen4Preset.Id;
+            bool performance=modelId is Qwen4BasaltPreset.PerformanceId or Qwen4BasaltPreset.LongId;
+            int context=modelId==Qwen4BasaltPreset.EverydayId?Qwen4BasaltPreset.EverydayContext:modelId==Qwen4BasaltPreset.LongId?Qwen4BasaltPreset.LongContext:Qwen4Preset.Context;
+            if(beforeQwen is {} previous){
+                if(previous.Fast==fast&&previous.Performance==performance&&previous.SessionContext==context)return;
+                StopQwenSession();
+            }
+            await SelectQwen4(fast,performance,context);return;
+        }
+        if(beforeQwen!=null){
+            if(modelId==NativeLlama.Alias)return;
+            StopQwenSession();
+            await RefreshModels();
+        }
+        if(modelId==BasaltPickerId){await SelectBasaltFromPicker();return;}
+        if(current.PreferBasalt){current.PreferBasalt=false;StopBasalt();current.AutoRoute=false;}
         if (!string.Equals(current.Model, modelId, StringComparison.OrdinalIgnoreCase))
         {
+            current.AutoRoute = false;
+            current.PreferBasalt=false;if(basaltChat==current.Id)basaltChat=null;
             current.Model = modelId;
             ApplyProfile(modelId);
         }
-        ToolTip.SetTip(model, SelectedModel.Note);
+        SyncMainModelPicker();
         Save();
         await LoadModel();
     }

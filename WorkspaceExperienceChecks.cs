@@ -12,22 +12,23 @@ namespace LocalDesk;
 
 public sealed partial class MainWindow
 {
-    internal static MainWindow CreateWorkspaceCheck(string directory, IClassicDesktopStyleApplicationLifetime app, bool agentCheck = false)
+    internal static MainWindow CreateWorkspaceCheck(string directory, IClassicDesktopStyleApplicationLifetime app, bool agentCheck = false,bool rustCheck=false)
     {
         var root = Path.Combine(directory, Guid.NewGuid().ToString("N"));
         var data = new ChatStore(root);
-        new DeskSettings { WorkingFolder = root, StartInAgent = agentCheck, RunNotifications = false }.Save(root);
+        new DeskSettings { WorkingFolder = root, StartInAgent = agentCheck, RunNotifications = false,DefaultEffortMode="Manual",AutoRouteNewChats=false,AutomaticModelHandoff=false,DefaultCollaborationMode="Off",DefaultPeerReview=false,DefaultTestReview=false,DefaultEscalateRepair=false,DefaultEscalateChat=false }.Save(root);
         var model = new WorkspaceCheckModel();
         var window = new MainWindow(true, new OllamaClient(model), data) { ShowInTaskbar = false };
-        var report = Path.Combine(directory, agentCheck ? "agent-answer-ui-result.txt" : "workspace-ui-result.txt");
+        var report = Path.Combine(directory, rustCheck?"project-211-ui-result.txt":agentCheck ? "agent-answer-ui-result.txt" : "workspace-ui-result.txt");
         window.Opened += async (_, _) =>
         {
             try
             {
-                if (agentCheck) await window.CheckAgentAnswerRecovery(model);
+                if(rustCheck)await window.CheckProject211(model);
+                else if (agentCheck) await window.CheckAgentAnswerRecovery(model);
                 else await window.CheckWorkspace(model);
-                File.WriteAllText(report, agentCheck ? "PASS: bundled Cline recovered a reasoning-only reply and marked an empty retry incomplete."
-                    : "PASS: workspace, queue, rich chat, result review, chat approvals, project presets and investigation checkpoints.");
+                File.WriteAllText(report, rustCheck?"PASS: project controls, Cargo recheck, bounded repair, read-only request. Qwen4 pack present = "+Qwen4BasaltPreset.Available():agentCheck ? "PASS: bundled Cline recovered a reasoning-only reply and marked an empty retry incomplete."
+                    : "PASS: workspace, queue, rich chat, result review, chat approvals, project presets, investigation checkpoints, workspace hub, recovery and learning tabs.");
                 app.Shutdown(0);
             }
             catch (Exception error)
@@ -53,9 +54,17 @@ public sealed partial class MainWindow
                 backend.AgentRequests[1]["think"]?.GetValue<bool>() == false,
                 "The agent did not make exactly one tool-free retry: " + status.Text);
             Require(result?.Successful == recover && (recover
-                ? result.Summary == "The evidence was inconclusive."
+                ? result.Text.Contains("The evidence was inconclusive — no action yet.", StringComparison.Ordinal) &&
+                    result.SummaryFromRun && result.Summary?.Contains("No file changes were verified", StringComparison.Ordinal) == true
                 : result.PauseReason?.Contains("without a visible final answer", StringComparison.Ordinal) == true),
                 "LocalDesk did not report the actual outcome: " + result?.Summary);
+            if (recover)
+            {
+                Show(current);
+                var card = (StackPanel)((Border)messageCards[result!.Marker]).Child!;
+                Require(card.Children.OfType<Expander>().Any(panel => panel.Header is "Model response" && panel.IsExpanded),
+                    "A saved project answer was hidden behind its run summary.");
+            }
         }
 
         NewChat();
@@ -67,12 +76,108 @@ public sealed partial class MainWindow
         Require(!edit.Successful && edit.VerifiedFiles.Count == 0 &&
             edit.EvidenceNote?.Contains(EditRunOutcome.NoVerifiedChanges, StringComparison.Ordinal) == true,
             "A finished edit response without verified changes was marked successful: " + status.Text);
+
+        NewChat();
+        backend.AgentRequests.Clear();
+        backend.ProduceFinalAnswer = false;
+        backend.IncludeAlternatives = true;
+        await RefreshModels();
+        preferences.AutomaticModelHandoff = true;
+        preferences.ModelVramGiB = 8;
+        preferences.Profiles[LocalModel.Large.Id] = new(16384, 4096, false);
+        preferences.Profiles[LocalModel.Gemma.Id] = new(16384, 4096, false);
+        input.Text = "Explain whether the evidence is sufficient.";
+        await Send();
+        var attempts = current.Messages.Where(message => message.Role == "assistant").ToList();
+        Require(attempts.Count == 2 && attempts[0].RunModel == LocalModel.Fast.Id &&
+            attempts[1].RunModel != attempts[0].RunModel && attempts[1].RetryOf == attempts[0].Marker &&
+            current.Activity.Count(entry => entry.Kind == "handoff") == 1,
+            "Automatic handoff should run only once and retain the first attempt: " + status.Text);
+    }
+
+    async Task CheckProject211(WorkspaceCheckModel backend)
+    {
+        if(Qwen4BasaltPreset.Available()){
+            await Qwen4BasaltPreset.VerifyRuntime(CancellationToken.None);
+            NewChat();SyncMainModelPicker();
+            Require(model.Items.Cast<LocalModel>().Any(m=>m.Id==QwenProjectSession.Id),"Missing Qwen4 in Project agent");
+            SelectQwenProject();
+            Require(current.QwenProject&&!current.AutoRoute&&((LocalModel?)model.SelectedItem)?.Id==QwenProjectSession.Id,"Qwen4 not selected");
+        }
+        foreach(string variant in new[]{"repair","bounded","readonly"}){
+            NewChat();
+            backend.AgentRequests.Clear();
+            backend.RustFixture=variant;
+            var root=Path.Combine(store.Root,"cargo-"+variant);
+            Directory.CreateDirectory(Path.Combine(root,"src"));
+            File.WriteAllText(Path.Combine(root,"src","lib.rs"),"pub fn value() -> u32 { \"bad\" }\n");
+            File.WriteAllText(Path.Combine(root,"Cargo.toml"),"[workspace]\n\n[package]\nname=\"ldprobe\"\nversion=\"0.1.0\"\nedition=\"2021\"\n");
+            File.WriteAllText(Path.Combine(root,"Cargo.lock"),"version = 4\n\n[[package]]\nname = \"ldprobe\"\nversion = \"0.1.0\"\n");
+            project.Text=root;
+            CommitProject();
+            var entry=Projects.Remember(root);
+            entry.ApproveProjectEdits=true;
+            entry.ApproveConfiguredChecks=true;
+            Projects.Save();
+            var dialog=ChooseBuildCheck();
+            await Dispatcher.UIThread.InvokeAsync(()=>{},DispatcherPriority.Background);
+            var menu=(StackPanel)OwnedWindows.Single(w=>w.Title=="Build check").Content!;
+            menu.Children.OfType<CheckBox>().Single().IsChecked=true;
+            menu.Children.OfType<Button>().Single(b=>Equals(b.Content,"Use this folder’s Cargo.toml")).RaiseEvent(new RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+            await dialog;
+            Require(current.BuildProject==Path.Combine(root,"Cargo.toml")&&current.AutoRepairBuild,"Wrong build settings");
+            current.TimeLimitMinutes=1;
+            input.Text=variant=="readonly"?"Explain this function.":"Fix the type mismatch in src/lib.rs to return 42.";
+            await Send();
+            var result=current.Messages.Last();
+            string detail=variant+" "+status.Text+" attempts="+result.RepairAttempts+" exit="+result.BuildCheck?.ExitCode+" requests="+backend.AgentRequests.Count+" "+result.PauseReason;
+            File.AppendAllText(Path.Combine(store.Root,"report.txt"),detail+"\n");
+            if(variant=="repair"){
+                Require(result.Successful&&result.RepairAttempts==1&&result.BuildCheck?.ExitCode==0&&result.VerifiedFiles.Count==1,detail);
+                Require(backend.AgentRequests.Skip(1).Any(x=>x.ToJsonString().Contains("E0308")),"Missing compiler feedback");
+            }else if(variant=="bounded")Require(!result.Successful&&result.RepairAttempts==2&&result.BuildCheck is {ExitCode:not 0}&&backend.AgentRequests.Count==3,detail);
+            else Require(result.RepairAttempts==0&&backend.AgentRequests.Count==1,detail);
+        }
     }
 
     async Task CheckWorkspace(WorkspaceCheckModel backend)
     {
         Require(current.Mode == "chat" && !projectBar.IsVisible && !reviewLatest.IsVisible, "A fresh chat unexpectedly opened Project agent.");
         var sourceChat = current;
+        SyncMainModelPicker();
+        Require(model.Items.Cast<LocalModel>().Any(m=>m.Id==BasaltPickerId),"Basalt missing from main picker.");
+        Require(!availableModels.Any(m=>m.Id==BasaltPickerId)&&!installedModels.Any(m=>m.Id==BasaltPickerId),"Backend selector leaked into model catalog.");
+        var fallback=sourceChat.Model;
+        sourceChat.PreferBasalt=true;SyncMainModelPicker();
+        Require((model.SelectedItem as LocalModel)?.Id==BasaltPickerId&&SelectedModel.Id==fallback&&sourceChat.Model==fallback,"Basalt changed fallback model.");
+        sourceChat.PreferBasalt=false;SyncMainModelPicker();
+
+        var originalResource=basaltResourceProfile;
+        var originalContext=sourceChat.BasaltContext;
+        var opening=ShowBasalt(isolatedFixture:true);
+        try{
+            await Dispatcher.UIThread.InvokeAsync(()=>{},DispatcherPriority.Background);
+            for(int i=0;i<200&&!opening.IsCompleted&&!OwnedWindows.Any(w=>w.Title?.StartsWith("Basalt",StringComparison.Ordinal)==true);i++)
+                await Task.Delay(50);
+            var modal=OwnedWindows.Single(w=>w.Title?.StartsWith("Basalt",StringComparison.Ordinal)==true);
+            try{
+                var presetPanel=(StackPanel)((ScrollViewer)modal.Content!).Content!;
+                var presets=presetPanel.Children.OfType<ComboBox>().Single(b=>b.Items.Cast<object>().Contains(BasaltPolicy.CpuOffload));
+                var serverContext=presetPanel.Children.OfType<ComboBox>().Single(b=>b.Items.Cast<object>().Contains(65536));
+                Require(Equals(presets.SelectedItem,originalResource),"Basalt changed the default preset.");
+                presets.SelectedItem=BasaltPolicy.CpuOffload;
+                Require(Equals(serverContext.SelectedItem,8192)&&!serverContext.IsEnabled&&basaltResourceProfile==BasaltPolicy.CpuOffload&&
+                    DeskSettings.Load(store.Root).BasaltResourcePolicy==BasaltPolicy.CpuOffload&&sourceChat.BasaltContext==originalContext,
+                    "8K preset selection, context lock, persistence, or original chat context failed.");
+                presets.SelectedItem=originalResource;
+                Require(serverContext.IsEnabled&&basaltResourceProfile==originalResource,"Leaving 8K did not restore normal controls.");
+            }finally{modal.Close();}
+        }finally{await opening.WaitAsync(TimeSpan.FromSeconds(10));}
+        var previousDefaults=preferences;
+        preferences=new DeskSettings();
+        var recommendedChat=NewConversation();
+        Require(recommendedChat.EffortMode=="Intelligent"&&recommendedChat.AutoRoute&&recommendedChat.CollaborationMode=="Collaborative"&&recommendedChat.TestSpecialistModel==LocalModel.Fast.Id&&recommendedChat.EscalateRepair,"Recommended defaults were not used for a fresh chat.");
+        preferences=previousDefaults;store.Chats.Remove(recommendedChat);store.Save();
         var fixture = Projects.Remember(Path.Combine(store.Root, "saved-project"));
         Directory.CreateDirectory(fixture.Folder);
         fixture.Model = LocalModel.Large.Id;
@@ -80,6 +185,72 @@ public sealed partial class MainWindow
         OpenSavedProject(fixture);
         Require(current.Project == fixture.Folder && current.Mode == "agent" && current.Model == fixture.Model &&
             Projects.Find(current.Project)?.Instructions == fixture.Instructions, "Opening a saved project lost its model or instructions.");
+        var originalWorkspaceChat=current; input.Text="unsent project workspace draft";CaptureDraft();PersistWorkspace(includeChats:true);
+        var anotherWorkspaceChat=NewConversation();Show(anotherWorkspaceChat);
+        OpenSavedProject(fixture,resumeWorkspace:true);
+        Require(ReferenceEquals(current,originalWorkspaceChat)&&input.Text=="unsent project workspace draft","Project resume did not restore the last chat and its draft.");
+        store.Chats.Remove(anotherWorkspaceChat);store.Save();RefreshHistory();
+        input.Text="";CaptureDraft();
+        File.WriteAllText(Path.Combine(fixture.Folder,"manifest.json"),"""{"manifest_version":2,"content_security_policy":"script-src 'self'","browser_specific_settings":{"gecko":{"id":"fixture@example.test"}}}""");
+        current.PeerReviewerModel=LocalModel.Fast.Id;
+        current.TestSpecialistModel=LocalModel.Fast.Id;
+        current.CollaborationMode="Collaborative";
+        backend.AgentRequests.Clear();
+        var originalModel=current.Model;
+        current.PreferBasalt=true;RestoreBackendChoice(current);SyncMainModelPicker();
+        Require((model.SelectedItem as LocalModel)?.Id==BasaltPickerId&&current.Model==originalModel,"Project Basalt selection lost fallback.");
+        // A folder reference remains read-only even with the native Basalt tool route.
+        ImportFiles([fixture.Folder]);
+        input.Text="Implement improvements";
+        int beforeAudit=current.Messages.Count;
+        await Send();
+        Require(current.Messages.Count==beforeAudit&&backend.AgentRequests.Count==0&&(status.Text??"").Contains("read-only"),"Basalt folder edit was dispatched.");
+        pendingFiles.Clear();attachments.Children.Clear();CaptureDraft();
+        current.PreferBasalt=false;RestoreBackendChoice(current);SyncMainModelPicker();
+        input.Text="What improvements would you make to this extension?";
+        await Send();
+        var audit=current.Messages.Last();
+        Require(audit.ReadOnlyAudit&&audit.Successful&&audit.VerifiedFiles.Count==0&&backend.AgentRequests.Count==0&&
+            !audit.PeerReviewRequired&&!audit.TestReviewRequired&&audit.Text.Contains("Existing CSP")&&
+            audit.Summary!.Contains("No project files written or extracted"),"Read-only audit dispatched an agent or misreported the result: "+status.Text);
+        Require(Directory.GetFiles(fixture.Folder).Length==1,"Audit wrote project files.");
+        string fixtureManifest=Path.Combine(fixture.Folder,"manifest.json");
+        var beforeFeatureAudit=File.ReadAllBytes(fixtureManifest);
+        Directory.CreateDirectory(Path.Combine(fixture.Folder,".git"));
+        trustedToolChats.Add(current.Id);
+        foreach(var preferBasalt in new[]{false,true}){
+            current.PreferBasalt=preferBasalt;
+            int activityBefore=current.Activity.Count;
+            input.Text=ProjectAudit.FeatureReviewExample;
+            await Send();
+            var featureAudit=current.Messages.Last();
+            Require(featureAudit.ReadOnlyAudit&&featureAudit.Successful&&featureAudit.RunModel==null&&
+                featureAudit.Text.Contains("Existing CSP")&&!featureAudit.Text.Contains("### Git history")&&
+                current.Activity.Skip(activityBefore).All(e=>e.Kind!="tool")&&backend.AgentRequests.Count==0&&
+                current.PreferBasalt==preferBasalt&&trustedToolChats.Contains(current.Id)&&
+                (!preferBasalt||featureAudit.Text.Contains("Model advisory skipped")),
+                "Feature request left the read-only path or changed backend/approval: "+featureAudit.Text);
+        }
+        Require(beforeFeatureAudit.SequenceEqual(File.ReadAllBytes(fixtureManifest))&&Directory.GetFiles(fixture.Folder).Length==1,"Feature review changed project files.");
+        current.PreferBasalt=false;RestoreBackendChoice(current);SyncMainModelPicker();
+        var attachedChat=NewConversation();Show(attachedChat);mode.SelectedIndex=0;
+        current.PreferBasalt=false;RestoreBackendChoice(current);SyncMainModelPicker();
+        ImportFiles([fixture.Folder]);
+        Require(pendingFiles.Count==1&&pendingFiles[0].IsFolder&&string.IsNullOrEmpty(pendingFiles[0].StoredPath),"Folder not attached as a reference.");
+        input.Text="Implement improvements";
+        int beforeFolder=current.Messages.Count;
+        await Send();
+        Require(current.Messages.Count==beforeFolder&&backend.AgentRequests.Count==0&&(status.Text??"").Contains("Folder attachments"),"Folder edits were not blocked.");
+        input.Text="What improvements would you make to this extension?";
+        await Send();
+        Require(current.Messages.Last() is {ReadOnlyAudit:true,Successful:true} folderReply&&folderReply.Text.Contains("Existing CSP")&&folderReply.VerifiedFiles.Count==0&&current.Messages[^2].Files.Single().IsFolder,"Chat folder audit did not complete.");
+        ImportFiles([Path.Combine(fixture.Folder,"manifest.json")]);
+        input.Text="What improvements would you make to this extension?";
+        await Send();
+        Require(current.Messages.Last() is {ReadOnlyAudit:true,Successful:true} manifestReply&&manifestReply.Text.Contains("Manifest-only review")&&manifestReply.Summary!.Contains("native audit")&&backend.AgentRequests.Count==0,"Manifest attachment audit did not complete.");
+        Require(Directory.GetFiles(fixture.Folder).Length==1,"Attachment review wrote project files.");
+
+        miniResult=null;
         OpenSample();
         Require(File.Exists(Path.Combine(current.Project, "README.md")) && current.AcceptanceCheck?.Kind == "Text present" &&
             input.Text?.Contains("LocalDesk sample completed", StringComparison.Ordinal) == true,
@@ -114,6 +285,7 @@ public sealed partial class MainWindow
         input.Text = "A saved draft";
         ImportFiles([path]);
         CaptureDraft();
+        ToggleActivity(true);
         workspace.ColumnDefinitions[2].Width = new GridLength(365);
         SaveActivityWidth();
         PersistWorkspace(includeChats: true);
@@ -168,7 +340,33 @@ public sealed partial class MainWindow
         result.ProjectUsed = store.Root;
         result.BuildCheck = new(0, path);
         result.VerifiedFiles.Add(new(path, "Added", "sample change") { AfterSnapshot = path });
-        Require(CheckOutcome(result) == "Build passed", "Independent check badge was incorrect.");
+        Require(RunReport.Checks(result) == "Build passed", "Independent check badge was incorrect.");
+        result.CollaborationState="Round limit reached; unresolved concerns";
+        result.AgentMessages.Add(new AgentMessage("Reviewer","Developer","fixture","Unresolved fixture concern","needs_review",DateTime.UtcNow));
+        var summary=SummaryCard(result);
+        var summaryBody=(StackPanel)summary.Child!;
+        var actionRow=summaryBody.Children.OfType<WrapPanel>().FirstOrDefault(w=>w.Children.OfType<Button>().Any(b=>Equals(b.Content,"Review results")));
+        Require(actionRow!=null&&actionRow.Orientation==Avalonia.Layout.Orientation.Horizontal,"Result actions are not horizontally wrapping.");
+        Require(!summaryBody.Children.OfType<Button>().Any(b=>Equals(b.Content,"Review results")),"Result action is still stacked.");
+        Require(summary.Padding.Top<=8,"Summary is not compact.");
+        Require(summaryBody.Children.OfType<TextBlock>().First().Text=="RESULT - REVIEW NEEDED","Unresolved concerns were hidden by successful completion.");
+        Require(actionRow!.Children.OfType<Button>().Any(b=>Equals(b.Content,"Agent conversation"))&&actionRow.Children.OfType<Button>().Count()>=3,"Agent action was not compacted.");
+        // Attach to a real window so Avalonia creates button templates and measures text.
+        var layoutFixture=new Window{Width=1050,Height=500,ShowInTaskbar=false,Content=summary};
+        try{
+            layoutFixture.Show(this);
+            await Dispatcher.UIThread.InvokeAsync(()=>{},DispatcherPriority.Background);
+            var buttons=actionRow.Children.OfType<Button>().ToArray();
+            actionRow.Width=960;
+            actionRow.Measure(new Size(960,1000));actionRow.Arrange(new Rect(0,0,960,actionRow.DesiredSize.Height));
+            Require(buttons[0].DesiredSize.Width>40&&buttons[0].Bounds.Y==buttons[1].Bounds.Y&&buttons[1].Bounds.X>buttons[0].Bounds.X,"Wide result did not arrange rendered controls horizontally.");
+            actionRow.Width=260;
+            actionRow.InvalidateMeasure();
+            actionRow.Measure(new Size(260,1000));actionRow.Arrange(new Rect(0,0,260,actionRow.DesiredSize.Height));
+            Require(buttons.Any(b=>b.Bounds.Y>buttons[0].Bounds.Y),"Narrow result did not wrap rendered controls: "+string.Join("; ",buttons.Select(b=>b.Content+" "+b.Bounds)));
+        }finally{layoutFixture.Close();}
+        result.AgentMessages.Clear();result.CollaborationState=null;
+
         var review = ReviewResults(result);
         var reviewWindow = OwnedWindows.Single(w => w.Title == "Review results");
         var panel = (StackPanel)((ScrollViewer)reviewWindow.Content!).Content!;
@@ -178,15 +376,79 @@ public sealed partial class MainWindow
         await review;
 
         var palette = ShowCommands();
+        if(palette.IsCompleted)await palette;
         var paletteWindow = OwnedWindows.Single(w => w.Title == "Quick actions");
-        var list = ((Grid)paletteWindow.Content!).Children.OfType<ListBox>().Single();
+        var layout=(Grid)paletteWindow.Content!;
+        var body=layout.Children.OfType<Grid>().Single();
+        var lists=body.Children.OfType<ListBox>().ToArray();
+        var list=lists[1];
+        Require(lists[0].Items.Cast<string>().Contains("Favourites")&&lists[0].Items.Cast<string>().Contains("Knowledge & research"),"Command palette categories missing.");
         Require(list.Items.Cast<string>().Any(label => label.StartsWith("Switch model")) &&
             list.Items.Cast<string>().Contains("Review latest results"), "Palette did not expose model and results actions.");
-        paletteWindow.Close();
+        var commandSearch=layout.Children.OfType<StackPanel>().First().Children.OfType<TextBox>().Single();
+        commandSearch.Text="study library";
+        Require(list.Items.Cast<string>().Any(x=>x.Contains("Study library and spaced repetition")),"Study command not searchable.");
+        lists[0].SelectedItem="Models & inference";
+        commandSearch.Text="saved citations";
+        await Dispatcher.UIThread.InvokeAsync(()=>{},DispatcherPriority.Background);
+        Require(list.Items.Cast<string>().Any(x=>x.Contains("Research notebook and source review")),"Global task search failed from another category.");
+        commandSearch.Text="proficency";
+        await Dispatcher.UIThread.InvokeAsync(()=>{},DispatcherPriority.Background);
+        Require(list.Items.Cast<string>().Any(x=>x.Contains("Model proficiency benchmark")),"Typo recovery failed.");
+        Require(list.ItemTemplate!=null,"Command rows did not receive native detail template.");
+        commandSearch.Text="uncertain restart";
+        await Dispatcher.UIThread.InvokeAsync(()=>{},DispatcherPriority.Background);
+        Require(list.Items.Cast<string>().Any(x=>x.Contains("Workflow recovery overview")),"Recovery command not searchable.");
+        commandSearch.Text="cross session writing";
+        await Dispatcher.UIThread.InvokeAsync(()=>{},DispatcherPriority.Background);
+        Require(list.Items.Cast<string>().Any(x=>x.Contains("Learning evidence")),"Learning command not searchable.");
+        commandSearch.Text="show sources";
+        await Dispatcher.UIThread.InvokeAsync(()=>{},DispatcherPriority.Background);
+        var sourceCommand=list.Items.Cast<string>().Single(x=>x.Contains("Show Sources / Evidence Library"));
+        list.SelectedItem=sourceCommand;
+        var launch=((StackPanel)((ScrollViewer)body.Children.OfType<Border>().Last().Child!).Content!).Children.OfType<Button>()
+            .Single(b=>Equals(b.Content,"Open selected action"));
+        await CheckEvidenceLibraryWindow(palette,launch);
+        await CheckManuscriptContinuity();
+
+        await CheckDraftContextUi(); await CheckPremiumWorkspaceViewUi();
+        ShowQueue();
+        var queueTestWindow=OwnedWindows.Single(w=>w.Title=="Run queue");
+        var idleCheck=((Grid)queueTestWindow.Content!).Children.OfType<WrapPanel>().Single().Children.OfType<CheckBox>().Single();
+        Require(idleCheck.IsChecked!=true,"Idle-only queue must be opt-in.");
+        idleCheck.IsChecked=true;
+        Require(WorkspaceSession.Load(store.Root).RunOnlyWhenIdle,"Idle gate was not persisted.");
+        idleCheck.IsChecked=false;
+        queueTestWindow.Close();
         await palette;
+        var hub=ShowFeatureHub();
+        var hubWindow=OwnedWindows.Single(w=>w.Title=="Workspace hub");
+        var hubStack=(StackPanel)((ScrollViewer)hubWindow.Content!).Content!;
+        var hubGrid=hubStack.Children.OfType<Grid>().Single();
+        Require(hubGrid.Children.OfType<Border>().Count()==6,"Dedicated hub cards missing.");
+        Require(hubGrid.Children.OfType<Border>().SelectMany(b=>((StackPanel)b.Child!).Children.OfType<Button>()).Any(b=>Equals(b.Content,"Recovery overview")),"Recovery hub entry missing.");
+        hubWindow.Close();await hub;
+        await ShowUnifiedActivitySection("Learning");
+        Require(activityTabs?.SelectedIndex==2&&activityTabs.Items.Count==4,"Learning tab not selected.");
+        await ShowUnifiedActivitySection("Recovery");
+        Require(activityTabs?.SelectedIndex==1,"Existing monitor did not select recovery tab.");
+        unifiedActivityWindow!.Close();
+        Require(unifiedActivityWindow==null&&activityTabs==null,"Monitor did not close cleanly.");
+        CheckPremiumWorkspace();
         await CheckSearchApproval();
         await CheckApproveAll();
         await CheckRunSetup();
+        var kept=current;var removed=NewConversation();RefreshHistory();
+        var menu=ChatHistoryMenu(removed);
+        var item=menu.Items.OfType<MenuItem>().Single();
+        Require(Equals(item.Header,"Delete chat"),"Chat context menu missing Delete chat.");
+        item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        await Dispatcher.UIThread.InvokeAsync(()=>{},DispatcherPriority.Background);
+        var confirm=OwnedWindows.Single(w=>w.Title=="Delete chat?");
+        var delete=(StackPanel)confirm.Content!;
+        delete.Children.OfType<StackPanel>().Single().Children.OfType<Button>().Single(b=>Equals(b.Content,"Delete chat")).RaiseEvent(new RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+        await Dispatcher.UIThread.InvokeAsync(()=>{},DispatcherPriority.Background);
+        Require(current==kept&&!store.Chats.Any(c=>c.Id==removed.Id)&&!new ChatStore(store.Root).Chats.Any(c=>c.Id==removed.Id),"Right-click deletion targeted the wrong chat or did not persist.");
     }
 
     async Task CheckRunSetup()
@@ -265,13 +527,21 @@ public sealed partial class MainWindow
         public List<string> Prompts { get; } = [];
         public List<JsonObject> AgentRequests { get; } = [];
         public bool ProduceFinalAnswer { get; set; }
+        public bool IncludeAlternatives { get; set; }
+        public string? RustFixture { get; set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var path = request.RequestUri!.AbsolutePath;
             var response = path switch
             {
-                "/api/tags" => "{\"models\":[]}",
+                "/api/tags" => IncludeAlternatives
+                    ? JsonSerializer.Serialize(new { models = new[] { LocalModel.Fast, LocalModel.Large, LocalModel.Gemma }
+                        .Select(model => new { name = model.Id, size = 1L << 30 }) })
+                    : "{\"models\":[]}",
+                // Make the simulated handoff independent of other programs using the physical GPU.
+                "/api/ps" when IncludeAlternatives => JsonSerializer.Serialize(new{models=new[]{
+                    new{name=LocalModel.Large.Id,size=3L<<30,size_vram=3L<<30,context_length=16384}}}),
                 "/api/ps" => "{\"models\":[]}",
                 "/api/show" => "{\"capabilities\":[\"vision\",\"tools\"]}",
                 _ => "{}"
@@ -291,8 +561,15 @@ public sealed partial class MainWindow
                     id = "fixture-completion", @object = "chat.completion.chunk", model = LocalModel.Fast.Id, created = 1,
                     choices = new[] { new { index = 0, delta, finish_reason = finish } }
                 }) + "\n\n";
+                if(RustFixture!=null){
+                    bool edit=RustFixture=="repair"&&AgentRequests.Count==2;
+                    var trial=Chunk(new{role="assistant"})+(edit
+                        ?Chunk(new{tool_calls=new[]{new{index=0,id="fix_sample",type="function",function=new{name="editor",arguments=JsonSerializer.Serialize(new{path="src/lib.rs",old_text="\"bad\"",new_text="42"})}}}})
+                        :Chunk(new{content="Ready for LocalDesk to check."}))+Chunk(new{},edit?"tool_calls":"stop")+"data: [DONE]\n\n";
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(trial, Encoding.UTF8, "text/event-stream") };
+                }
                 var stream = Chunk(new { role = "assistant" }) + (ProduceFinalAnswer && AgentRequests.Count == 2
-                    ? Chunk(new { content = "The evidence was inconclusive." }) : Chunk(new { reasoning_content = "Test reasoning without an answer." })) +
+                    ? Chunk(new { content = "The evidence was inconclusive — no action yet." }) : Chunk(new { reasoning_content = "Test reasoning without an answer." })) +
                     Chunk(new { }, "stop") + "data: [DONE]\n\n";
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(stream, Encoding.UTF8, "text/event-stream") };
             }

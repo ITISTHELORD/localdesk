@@ -10,8 +10,11 @@ public sealed class WorkspaceSession
 {
     public string? ChatId { get; set; }
     public double ActivityWidth { get; set; } = 300;
+    public double DockWidth { get; set; } = 390;
+    public Dictionary<string,ChatViewBookmark> ChatViews {get;set;}=[];
+    public Dictionary<string,string> ProjectChats {get;set;}=[];
     public List<string> Pending { get; set; } = [];
-    public string? Running { get; set; }
+    public string? Running { get; set; } public bool RunOnlyWhenIdle { get; set; }
     public int? MiniX { get; set; }
     public int? MiniY { get; set; }
     public bool MiniTopmost { get; set; } = true;
@@ -39,10 +42,14 @@ public sealed partial class MainWindow
     Window? queueWindow;
     Action? refreshQueue;
     bool queueEnabled, drainingQueue, requestStreaming, closingWorkspace;
+    readonly DispatcherTimer idleQueueTick = new() { Interval=TimeSpan.FromSeconds(15) };
+    string? idleQueueReason;
 
     void InitializeSession()
     {
-        session = WorkspaceSession.Load(store.Root);
+        session = WorkspaceSession.Load(store.Root); session.ChatViews??=[];session.ProjectChats??=[]; RestorePremiumDockWidth(session.DockWidth); ConfigurePremiumWorkspaceMemory();
+        idleQueueTick.Tick+=(_,_)=>{idleQueueTick.Stop();ScheduleQueue();};
+        Closed+=(_,_)=>idleQueueTick.Stop();
         lastActivityWidth = double.IsFinite(session.ActivityWidth) ? Math.Clamp(session.ActivityWidth, 220, 700) : 300;
         input.TextChanged += (_, _) =>
         {
@@ -70,10 +77,10 @@ public sealed partial class MainWindow
     {
         if (!store.Chats.Contains(current)) return;
         session.ChatId = current.Id;
-        session.ActivityWidth = lastActivityWidth;
+        session.ActivityWidth = lastActivityWidth; session.DockWidth=PremiumDockWidth; RememberPremiumProject();
         try
         {
-            if (includeChats) store.Save();
+            if (includeChats) store.Save(current);
             session.Save(store.Root);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -98,29 +105,14 @@ public sealed partial class MainWindow
         UpdateQueueButton();
     }
 
-    void AddDraftAttachment(Control preview, Action remove)
-    {
-        var panel = new StackPanel { Spacing = 5, Margin = new Thickness(2, 2, 10, 6), MaxWidth = 180 };
-        panel.Children.Add(preview);
-        var button = Button("Remove", (_, _) =>
-        {
-            remove();
-            attachments.Children.Remove(panel);
-            CaptureDraft();
-            PersistWorkspace(includeChats: true);
-        });
-        button.FontSize = 10;
-        button.Padding = new Thickness(5, 2);
-        panel.Children.Add(button);
-        attachments.Children.Add(panel);
-    }
+    void AddDraftAttachment(Control preview, Action remove)=>AddPremiumDraftAttachment(preview, remove);
 
-    bool HasDraft => !string.IsNullOrWhiteSpace(input.Text) || pendingImages.Count + pendingFiles.Count > 0;
+    bool HasDraft => !string.IsNullOrWhiteSpace(input.Text) || pendingImages.Count + pendingFiles.Count + qwenExcerpts.Count > 0;
     bool CanEditDraft => !busy || requestStreaming;
 
     void UpdateQueueButton()
     {
-        if (queueDraft != null) queueDraft.IsEnabled = CanEditDraft && HasDraft;
+        if (queueDraft != null) queueDraft.IsEnabled = current.WriterModel==null && CanEditDraft && HasDraft;
     }
 
     void RefreshQueue()
@@ -131,6 +123,8 @@ public sealed partial class MainWindow
 
     void EnqueueDraft()
     {
+        if(current.WriterModel!=null){status.Text="Review and send writing drafts directly. They are not queued.";return;}
+        if(beforeQwen!=null||qwenExcerpts.Count>0){status.Text="Send Qwen4 requests directly. Its temporary session and excerpts are not queued.";return;}
         if (!CanEditDraft || !HasDraft) return;
         if (!busy && current.Mode == "agent") CommitProject();
         if (current.Mode == "agent" && !Directory.Exists(current.Project))
@@ -145,9 +139,12 @@ public sealed partial class MainWindow
             Model = current.Model, Mode = current.Mode, Project = current.Project, BuildProject = current.BuildProject,
             BranchFolder = current.BranchFolder, ParentChat = current.BranchFolder != null ? current.ParentChat : null,
             ContextTokens = current.ContextTokens, OutputTokens = current.OutputTokens, Thinking = current.Thinking,
+            EffortMode=current.EffortMode,Sampling=current.Sampling,SemanticMemoryEnabled=current.SemanticMemoryEnabled,EscalateChat=current.EscalateChat,UseRepositoryContext=current.UseRepositoryContext,CollaborationMode=current.CollaborationMode,CollaborationMinutes=current.CollaborationMinutes,PeerReviewerModel=current.PeerReviewerModel,TestSpecialistModel=current.TestSpecialistModel,EscalateRepair=current.EscalateRepair,
             TimeLimitMinutes = current.TimeLimitMinutes, Draft = input.Text ?? "", DraftFiles = pendingFiles.ToList(),
             AcceptanceCriteria=current.AcceptanceCriteria,AcceptanceCheck=current.AcceptanceCheck,ReviewBeforeChanges=current.ReviewBeforeChanges
         };
+        queued.FromPhone=current.FromPhone;queued.AutoRepairBuild=current.AutoRepairBuild;queued.QwenProject=current.QwenProject;queued.GlimmerProject=current.GlimmerProject;queued.NanoProject=current.NanoProject;
+        if(current.QwenProject&&!current.FromPhone)DesktopWorkflow.Copy(current,queued);
         if (queued.Title.Length > 45) queued.Title = queued.Title[..42] + "…";
         try { queued.DraftImages.AddRange(pendingImages.Select(path => store.ImportImage(path, queued.Id))); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -180,6 +177,9 @@ public sealed partial class MainWindow
         layout.Children.Add(list);
         var actions = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
         var toggle = Button("Start queue", (_, _) => { queueEnabled = !queueEnabled; RefreshQueue(); ScheduleQueue(); });
+        var onlyIdle=new CheckBox { Content="Start queued jobs only when this PC is idle", IsChecked=session.RunOnlyWhenIdle, Margin=new Thickness(0,0,9,0) };
+        onlyIdle.IsCheckedChanged+=(_,_)=>{session.RunOnlyWhenIdle=onlyIdle.IsChecked==true;idleQueueReason=null;idleQueueTick.Stop();PersistWorkspace();RefreshQueue();ScheduleQueue();};
+        actions.Children.Add(onlyIdle);
         var up = Button("Move up", (_, _) => Move(-1));
         var down = Button("Move down", (_, _) => Move(1));
         var cancel = Button("Remove from queue", (_, _) =>
@@ -213,11 +213,11 @@ public sealed partial class MainWindow
         {
             var selected = list.SelectedIndex;
             list.ItemsSource = session.Pending.Select(id => store.Chats.First(c => c.Id == id))
-                .Select(c => $"{c.Title}  |  {LocalModel.FromTag(c.Model).Name}\n{(c.Mode == "agent" ? c.Project : "Chat")}").ToArray();
+                .Select(c => $"{c.Title}  |  {ShownModel(c)}\n{(c.Mode == "agent" ? c.Project : "Chat")}").ToArray();
             list.SelectedIndex = Math.Min(selected, session.Pending.Count - 1);
             toggle.Content = queueEnabled ? "Pause queue" : "Start queue";
             var running = store.Chats.FirstOrDefault(c => c.Id == session.Running);
-            state.Text = (running != null ? "Running · " + running.Title + "\n" : "") +
+            state.Text = (session.RunOnlyWhenIdle ? (idleQueueReason??"Idle-only gate is on. LocalDesk must stay open; this controls job start only.")+"\n" : "")+(running != null ? "Running · " + running.Title + "\n" : "") +
                 (queueEnabled ? "Jobs run one at a time. An incomplete run pauses the queue." : "Queue paused. Removed jobs stay in history as drafts.");
             UpdateButtons();
         };
@@ -231,16 +231,30 @@ public sealed partial class MainWindow
 
     void ScheduleQueue()
     {
-        if (closingWorkspace || !queueEnabled || drainingQueue || busy || sendingRequest || session.Pending.Count == 0) return;
+        if (closingWorkspace || runningPlan || voiceConversationActive || !queueEnabled || drainingQueue || busy || sendingRequest || session.Pending.Count == 0) return;
         Dispatcher.UIThread.Post(async () => await DrainQueue(), DispatcherPriority.Background);
     }
 
     async Task DrainQueue()
     {
-        if (closingWorkspace || !queueEnabled || drainingQueue || busy || sendingRequest || session.Pending.Count == 0) return;
+        if (closingWorkspace || runningPlan || voiceConversationActive || !queueEnabled || drainingQueue || busy || sendingRequest || session.Pending.Count == 0) return;
         drainingQueue = true;
+        bool deferForIdle = false;
         try
         {
+            if(session.RunOnlyWhenIdle)
+            {
+                string? reason;
+                if(ollama.Http.BaseAddress?.IsLoopback!=true)
+                    reason="Idle-only mode will not automatically start work on a remote model endpoint.";
+                else
+                    reason=await IdleQueueGate.Read();
+                if(closingWorkspace || runningPlan || voiceConversationActive || !queueEnabled || busy || sendingRequest || session.Pending.Count==0)return;
+                if(ollama.Http.BaseAddress?.IsLoopback!=true)reason="Idle-only mode will not automatically start work on a remote model endpoint.";
+                if(session.RunOnlyWhenIdle&&reason!=null)
+                {idleQueueReason=reason;deferForIdle=true;return;}
+                idleQueueReason=null;
+            }
             var id = session.Pending[0];
             var job = store.Chats.First(c => c.Id == id);
             session.Running = id;
@@ -268,7 +282,8 @@ public sealed partial class MainWindow
             PersistWorkspace();
             drainingQueue = false;
             RefreshQueue();
-            ScheduleQueue();
+            if(deferForIdle && !closingWorkspace && queueEnabled && session.Pending.Count>0)idleQueueTick.Start();
+            else ScheduleQueue();
         }
     }
 }

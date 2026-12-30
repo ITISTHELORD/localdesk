@@ -22,7 +22,7 @@ static class ModelComparison
         return source[..index] + replacement + source[(index + find.Length)..];
     }
 
-    internal static void CopyProject(string source, string target, CancellationToken ct)
+    internal static void CopyProject(string source, string target, CancellationToken ct,bool sourceOnly=false)
     {
         if (WorkspaceScope.RelativeFile(source, target) != null || WorkspaceScope.HasReparsePoint(source))
             throw new IOException("Choose a regular source folder outside the benchmark storage folder.");
@@ -40,6 +40,8 @@ static class ModelComparison
                 ct.ThrowIfCancellationRequested();
                 var info = new FileInfo(file);
                 if (info.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                if(sourceOnly&&(BasaltNativeTools.Sensitive(info.Name)||info.Extension.ToLowerInvariant() is
+                    ".pfx" or ".p12" or ".pem" or ".key" or ".snk" or ".exe" or ".msi" or ".dll" or ".pdb" or ".gguf" or ".bin" or ".zip" or ".7z" or ".rar"))continue;
                 if (++count > 18000 || (total += info.Length) > 2L * 1024 * 1024 * 1024)
                     throw new IOException("This project exceeds the comparison copy limit of 18,000 files or 2 GiB.");
                 File.Copy(file, Path.Combine(folder.Target, info.Name));
@@ -47,6 +49,7 @@ static class ModelComparison
             foreach (var dir in Directory.EnumerateDirectories(folder.Source))
             {
                 var name = Path.GetFileName(dir);
+                if(sourceOnly&&(BasaltNativeTools.Sensitive(name)||name.ToLowerInvariant() is "target" or "build" or "dist"))continue;
                 // The build can require checked-in vendor sources and packages.
                 if (name is not ("vendor" or "packages") && WorkspaceScope.Excluded.Contains(name)) continue;
                 if (!File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint))

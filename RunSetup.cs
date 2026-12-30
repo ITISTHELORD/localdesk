@@ -18,9 +18,9 @@ public sealed partial class MainWindow
         panel.Children.Add(EvidenceText("Set what this chat should deliver and how LocalDesk will verify it."));
         var criteria = new TextBox { Text=current.AcceptanceCriteria, PlaceholderText="Expected behavior and any manual checks…", AcceptsReturn=true, Height=100, MaxLength=3000, TextWrapping=TextWrapping.Wrap };
         var review = new CheckBox { Content="Pause after investigation, before the first edit or command", IsChecked=current.ReviewBeforeChanges };
-        var choices = new[] { "Use saved project check", "Text present", "Text absent", ".NET test filter" };
+        var choices = new[] { "Use saved project check", "Text present", "Text absent", ".NET test filter", "JavaScript syntax", "Node.js behavior test" };
         var kind = new ComboBox { ItemsSource=choices, SelectedItem=current.AcceptanceCheck?.Kind ?? choices[0] };
-        var path = new TextBox { Text=current.AcceptanceCheck?.RelativePath, PlaceholderText="Project-relative file or test .csproj" };
+        var path = new TextBox { Text=current.AcceptanceCheck?.RelativePath, PlaceholderText="Project-relative file path" };
         var expected = new TextBox { Text=current.AcceptanceCheck?.Expected, PlaceholderText="Exact text or test filter", MaxLength=2000 };
         var note = EvidenceText("");
         panel.Children.Add(criteria);
@@ -30,7 +30,11 @@ public sealed partial class MainWindow
         panel.Children.Add(path);
         panel.Children.Add(expected);
         panel.Children.Add(note);
-        void Update() { path.IsVisible=expected.IsVisible=kind.SelectedIndex>0; }
+        void Update()
+        {
+            path.IsVisible = kind.SelectedIndex > 0;
+            expected.IsVisible = path.IsVisible && !Verification.IsNodeCheck(kind.SelectedItem?.ToString() ?? "");
+        }
         kind.SelectionChanged+=(_,_)=>Update();
         Update();
         var actions=new WrapPanel { Orientation=Orientation.Horizontal };
@@ -57,7 +61,7 @@ public sealed partial class MainWindow
         var panel=new StackPanel {Margin=new Thickness(20),Spacing=12};
         panel.Children.Add(EvidenceText(entry.Folder));
         var edits=new CheckBox {Content="Allow supported edits inside this source folder",IsChecked=entry.ApproveProjectEdits};
-        var checks=new CheckBox {Content="Allow LocalDesk's configured .NET build and focused test",IsChecked=entry.ApproveConfiguredChecks};
+        var checks=new CheckBox {Content="Allow LocalDesk’s configured build and focused checks",IsChecked=entry.ApproveConfiguredChecks};
         panel.Children.Add(edits);
         panel.Children.Add(checks);
         panel.Children.Add(EvidenceText("Other tool actions follow the chat's approval settings. Use this for a project whose edits and build scripts you trust."));
@@ -76,6 +80,7 @@ public sealed partial class MainWindow
     bool ReviewProjectPreset(string name,JsonObject args,bool configuredCheck)
     {
         if(current.BranchFolder!=null||Projects.Find(current.Project) is not { } entry)return false;
+        if(!ProjectProfile.MeetsScope(entry,name,args,configuredCheck))return false;
         var allowed=configuredCheck?entry.ApproveConfiguredChecks:
             entry.ApproveProjectEdits&&ToolReviewGate.SafeBranchEdit(name,args,current.Project);
         if(allowed)AddActivity("review","Allowed by project preset · "+name);
@@ -102,7 +107,12 @@ public sealed partial class MainWindow
         dialog.Content=new ScrollViewer {Content=panel};
         using var registration=ct.Register(()=>Dispatcher.UIThread.Post(()=>dialog.Close(false)));
         if(ct.IsCancellationRequested)return false;
-        bool proceed=await ShowRunApproval(dialog);
+        var review=BeginPhoneReview("Investigation · continue to review",proposal.Name+"\n"+proposal.Arguments,yes=>{
+            if(ct.IsCancellationRequested||!dialog.IsVisible)return false;
+            dialog.Close(yes);return true;
+        });
+        bool proceed;
+        try{proceed=await ShowRunApproval(dialog);}finally{EndPhoneReview(review);}
         if(ct.IsCancellationRequested)return false;
         if(proceed)checkpoint.ReviewAcknowledged=true;
         else if(!string.IsNullOrWhiteSpace(steering.Text))checkpoint.Steering=steering.Text.Trim();
@@ -114,13 +124,23 @@ public sealed partial class MainWindow
     async Task EditSavedSteering()
     {
         if(busy||RunJournal.Load(store.Root,current.Id) is not { } checkpoint)return;
-        var dialog=UtilityWindow("Edit next step",640,335);
-        var text=new TextBox {Text=checkpoint.Steering,PlaceholderText="What should the agent do when it resumes?",AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,Height=128,MaxLength=3000};
+        var dialog=UtilityWindow("Scope retry",640,380);
+        var text=new TextBox {Text=checkpoint.Steering,PlaceholderText="Name the file or folder to focus on and the next action to take.",AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,Height=128,MaxLength=3000};
         var panel=new StackPanel {Margin=new Thickness(20),Spacing=10};
         panel.Children.Add(EvidenceText(checkpoint.LastTool??"No completed tool action was recorded yet."));
         panel.Children.Add(text);
         panel.Children.Add(Button("Save next step",(_,_)=>{checkpoint.Steering=text.Text?.Trim()??"";RunJournal.Save(store.Root,current.Id,checkpoint);dialog.Close();}));
+        var retry = Button("Retry with this scope", (_,_) =>
+        {
+            if (string.IsNullOrWhiteSpace(text.Text)) return;
+            checkpoint.Steering = text.Text.Trim();
+            RunJournal.Save(store.Root,current.Id,checkpoint);
+            dialog.Close(true);
+        });
+        retry.IsEnabled = !string.IsNullOrWhiteSpace(text.Text) && !checkpoint.AgentDone;
+        text.TextChanged += (_,_) => retry.IsEnabled = !string.IsNullOrWhiteSpace(text.Text) && !checkpoint.AgentDone;
+        panel.Children.Add(retry);
         dialog.Content=panel;
-        await dialog.ShowDialog(this);
+        if (await dialog.ShowDialog<bool>(this)) await ResumeSaved();
     }
 }

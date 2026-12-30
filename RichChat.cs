@@ -31,10 +31,10 @@ public sealed partial class MainWindow
         pane.Children.Add(jumpToLatest);
         scroller.ScrollChanged += (_, e) =>
         {
-            var nearBottom = scroller.Extent.Height - scroller.Viewport.Height - scroller.Offset.Y < 42;
+            if(restoringPremiumView)return; var nearBottom = scroller.Extent.Height - scroller.Viewport.Height - scroller.Offset.Y < 42;
             if (nearBottom) followChat = true;
             else if (Math.Abs(e.OffsetDelta.Y) > .01 && Math.Abs(e.ExtentDelta.Y) < .01) followChat = false;
-            jumpToLatest.IsVisible = !followChat;
+            jumpToLatest.IsVisible = !followChat; if(Math.Abs(e.OffsetDelta.Y)>.01&&Math.Abs(e.ExtentDelta.Y)<.01)RecordPremiumScroll();
         };
     }
 
@@ -47,7 +47,7 @@ public sealed partial class MainWindow
 
     Control RenderMarkdown(string markdown, double fontSize = 15)
     {
-        var content = new StackPanel { Spacing = 9 };
+        var content = new StackPanel { Spacing = 3 };
         if (markdown.Length > 100_000) { content.Children.Add(ChatText(markdown, fontSize)); return content; }
         foreach (var block in Markdown.Parse(markdown, ChatMarkdown)) content.Children.Add(RenderBlock(block, fontSize));
         return content;
@@ -72,13 +72,13 @@ public sealed partial class MainWindow
                     BorderThickness = new Thickness(2, 0, 0, 0), BorderBrush = Brush("#74A89F"), Background = Brush("#212B35") };
             case ListBlock list:
             {
-                var rows = new StackPanel { Spacing = 5 };
+                var rows = new StackPanel { Spacing = 3 };
                 if (!int.TryParse(list.OrderedStart, out var number)) number = 1;
                 foreach (var item in list.OfType<ListItemBlock>())
                 {
                     var row = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
                     var marker = ChatText(list.IsOrdered ? $"{number++}." : "•", fontSize);
-                    marker.Margin = new Thickness(0, 0, 9, 0);
+                    marker.Margin = new Thickness(0,0,6,0);
                     row.Children.Add(marker);
                     var body = BlockGroup(item, fontSize);
                     Grid.SetColumn(body, 1);
@@ -99,7 +99,7 @@ public sealed partial class MainWindow
                     for (int column = 0; column < rows[row].Count; column++)
                     {
                         if (rows[row][column] is not TableCell cell) continue;
-                        var box = new Border { Child = BlockGroup(cell, fontSize - 1), Padding = new Thickness(8), Background = Brush(rows[row].IsHeader ? "#293A47" : "#222C37") };
+                        var box = new Border { Child = BlockGroup(cell, fontSize - 1), Padding = new Thickness(5), Background = Brush(rows[row].IsHeader ? "#293A47" : "#222C37") };
                         Grid.SetRow(box, row);
                         Grid.SetColumn(box, column);
                         grid.Children.Add(box);
@@ -118,7 +118,7 @@ public sealed partial class MainWindow
 
     StackPanel BlockGroup(ContainerBlock block, double fontSize)
     {
-        var panel = new StackPanel { Spacing = 5 };
+        var panel = new StackPanel { Spacing = 3 };
         foreach (var item in block) panel.Children.Add(RenderBlock(item, fontSize));
         return panel;
     }

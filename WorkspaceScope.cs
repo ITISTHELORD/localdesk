@@ -8,12 +8,17 @@ namespace LocalDesk;
 static class WorkspaceScope
 {
     internal static readonly HashSet<string> Excluded = new(
-        [".git", ".svn", ".vs", "node_modules", "bin", "obj", "vendor", "packages", ".venv"], StringComparer.OrdinalIgnoreCase);
+        [".git", ".svn", ".vs", "node_modules", "target", "bin", "obj", "vendor", "packages", ".venv"], StringComparer.OrdinalIgnoreCase);
 
     public static bool IsBroad(string folder, string fallback)
     {
-        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
-        return new[] { fallback, @"D:\Documents", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+        // An ordinary text chat may have no working folder. Treat missing or
+        // invalid paths as broad/unavailable rather than accidentally scanning the current directory.
+        if(string.IsNullOrWhiteSpace(folder)||!Path.IsPathFullyQualified(folder))return true;
+        string root;
+        try{root=Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));}
+        catch(Exception e) when(e is ArgumentException or NotSupportedException or IOException){return true;}
+        return new[] { fallback, Path.Combine(Path.GetPathRoot(root) ?? root, "Documents"), Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Path.GetPathRoot(root) ?? root }
             .Where(Path.IsPathFullyQualified)
             .Any(path => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)).Equals(root, StringComparison.OrdinalIgnoreCase));

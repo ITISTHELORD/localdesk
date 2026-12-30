@@ -38,13 +38,13 @@ static class ProficiencyChecks
         if(Verification.TestCounts(results)!=(1,0))throw new Exception("TRX pass counts were not read.");
     }
 
-    public static async Task AchievementEdits(string area,string source,CancellationToken ct)
+    public static async Task ExampleEdits(string area,string source,CancellationToken ct)
     {
         var parent=Directory.CreateDirectory(Path.Combine(area,"labs-edits-"+Guid.NewGuid().ToString("N"))).FullName;
         var project=Path.Combine(parent,"source");
         ModelComparison.CopyProject(source,project,ct);
-        const string relative="src/AchievementLabs.Desktop/MainWindow.axaml";
-        const string target="src/AchievementLabs.Desktop/AchievementLabs.Desktop.csproj";
+        const string relative="src/Example.Desktop/MainWindow.axaml";
+        const string target="src/Example.Desktop/Example.Desktop.csproj";
         var layout=Path.Combine(project,relative);
         string expected=File.ReadAllText(layout);
         var client=new OllamaClient();
@@ -74,13 +74,13 @@ static class ProficiencyChecks
                 ". Use the editor tool only. Preserve all unrelated text. Do not run builds or commands.\n"+sourceMatches,ct);
             var check=await Verification.CheckText(project,new("Text present",relative,newMarkup),ct);
             if(!check.Passed||File.ReadAllText(layout)!=expected)
-                throw new Exception("AchievementLabs edit check failed for "+handler+" · "+bridge.ReviewGate.Blocked);
+                throw new Exception("Example edit check failed for "+handler+" · "+bridge.ReviewGate.Blocked);
             File.AppendAllText(Path.Combine(parent,"progress.txt"),"Verified exact requested edit to "+handler+"\n");
         }
         var result=await ProjectEvidence.Build(Path.Combine(project,target),project,Path.Combine(parent,"build.log"),ct);
-        if(result.ExitCode!=0)throw new Exception("Isolated AchievementLabs build failed. "+result.LogPath);
-        File.WriteAllText(Path.Combine(AppContext.BaseDirectory,"achievement-edits-passed.txt"),
-            "Both isolated AchievementLabs label edits matched the exact expected source and passed the desktop Release build. "+result.LogPath);
+        if(result.ExitCode!=0)throw new Exception("Isolated Example build failed. "+result.LogPath);
+        File.WriteAllText(Path.Combine(AppContext.BaseDirectory,"example-edits-passed.txt"),
+            "Both isolated Example label edits matched the exact expected source and passed the desktop Release build. "+result.LogPath);
     }
 
     public static async Task Live(string area,string achievement,CancellationToken ct)
@@ -93,7 +93,7 @@ static class ProficiencyChecks
         {
             var hits=CodeFocus.Find(achievement,area,task,[],ct);
             if(!hits.Contains("MainWindow.axaml.cs:")||!hits.Contains(method+"("))
-                throw new Exception("AchievementLabs search did not surface "+method+": "+hits);
+                throw new Exception("Example search did not surface "+method+": "+hits);
         }
 
         var root=Directory.CreateDirectory(Path.Combine(area,"live-repair-"+Guid.NewGuid().ToString("N"))).FullName;
@@ -125,6 +125,6 @@ static class ProficiencyChecks
         var assertion=await Verification.CheckText(root,check,ct);
         if(edits==0||passed.ExitCode!=0||!assertion.Passed)throw new Exception("Live repair did not pass: "+bridge.ReviewGate.Blocked);
         File.WriteAllText(Path.Combine(AppContext.BaseDirectory,"proficiency-live.txt"),
-            "Two AchievementLabs source lookups returned the real click handlers. A gated 9B repair fixed CS1525 and passed both the Release build and exact text assertion.");
+            "Two Example source lookups returned the real click handlers. A gated 9B repair fixed CS1525 and passed both the Release build and exact text assertion.");
     }
 }

@@ -33,6 +33,8 @@ static class ProjectBrief
             if (limit < instructions.Length) output.Append("\n[Project instructions shortened for the context budget.]");
             available -= limit;
         }
+        var writing=ProjectProfile.WritingRulesBlock(project.WritingRules,Math.Max(0,available/2));
+        output.Append(writing); available=Math.Max(0,available-writing.Length);
         foreach (var relative in project.PinnedFiles.Take(12))
         {
             output.Append("\nPinned reference · ").Append(relative);
@@ -76,8 +78,13 @@ public sealed partial class MainWindow
         var text = new TextBox { Text = entry.Instructions, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
             Height = 175, MaxLength = 6000, PlaceholderText = "Build steps, conventions, source entry points…" };
         panel.Children.Add(text);
+        var corrections=new TextBox{Text=entry.Corrections,AcceptsReturn=true,Height=88,MaxLength=500,TextWrapping=TextWrapping.Wrap,PlaceholderText="Corrections to remember in this project, e.g. use integer cents for money"};
+        panel.Children.Add(MenuLabel("Corrections for Glimmer and Qwen"));
+        panel.Children.Add(corrections);
         panel.Children.Add(new TextBlock { Text = "Pinned files", FontSize = 18, FontWeight = FontWeight.SemiBold });
-        panel.Children.Add(EvidenceText("Use source and reference files inside this project. LocalDesk sends short excerpts of supported text files with agent requests."));
+        panel.Children.Add(EvidenceText("Qwen4 and Glimmer use up to 900 characters of instructions and the first six eligible paths as reading hints. Other project agents can include short text excerpts."));
+        var useReviewed=new CheckBox{Content="Suggest files from edits I accepted in this project",IsChecked=entry.UseReviewedPaths};
+        panel.Children.Add(useReviewed);
         var pinned = entry.PinnedFiles.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var list = new ListBox { ItemsSource = pinned.ToArray(), Height = 130 };
         panel.Children.Add(list);
@@ -107,6 +114,8 @@ public sealed partial class MainWindow
             var saved=Projects.Remember(entry.Folder);
             saved.BuildTarget=entry.BuildTarget;
             saved.Instructions=text.Text?.Trim()??"";
+            saved.Corrections=entry.Corrections=corrections.Text?.Trim()??"";
+            saved.UseReviewedPaths=entry.UseReviewedPaths=useReviewed.IsChecked==true;
             saved.PinnedFiles=pinned;
             Projects.Save();
             entry.Instructions=saved.Instructions;
